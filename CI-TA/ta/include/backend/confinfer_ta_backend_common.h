@@ -13,4 +13,6 @@ ta_param_t *ta_backend_param_by_role(const ta_layer_exec_ctx_t *ctx, uint32_t ro
 
 const void *ta_backend_attr(const ta_layer_exec_ctx_t *ctx, size_t min_size);
 
+void *ta_backend_workspace(const ta_layer_exec_ctx_t *ctx, size_t min_size);
+
 #endif

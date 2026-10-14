@@ -16,7 +16,7 @@ namespace perf {
 using PerfClock = std::chrono::steady_clock;
 using PerfDuration = std::chrono::nanoseconds;
 
-struct PerfConfig {
+struct PerfConfig { // 配置测试次数
     UINT warmup_iters;
     UINT measure_iters;
     BOOL sort_samples;
@@ -114,20 +114,26 @@ inline PerfStats make_stats(const std::string& name,
         return stats;
     }
 
-    if (cfg.sort_samples) {
-        std::sort(stats.samples_ns.begin(), stats.samples_ns.end());
-    }
-
-    stats.min_ns = stats.samples_ns.front();
-    stats.max_ns = stats.samples_ns.back();
     stats.total_ns = 0;
     for (auto it = stats.samples_ns.begin(); it != stats.samples_ns.end(); ++it) {
         stats.total_ns += *it;
     }
+    const auto minmax = std::minmax_element(stats.samples_ns.begin(), stats.samples_ns.end());
+    stats.min_ns = *minmax.first;
+    stats.max_ns = *minmax.second;
     stats.mean_ns = static_cast<double>(stats.total_ns)
         / static_cast<double>(stats.samples_ns.size());
-    stats.p50_ns = percentile_sorted(stats.samples_ns, 0.50);
-    stats.p95_ns = percentile_sorted(stats.samples_ns, 0.95);
+    if (cfg.sort_samples) {
+        std::sort(stats.samples_ns.begin(), stats.samples_ns.end());
+        stats.p50_ns = percentile_sorted(stats.samples_ns, 0.50);
+        stats.p95_ns = percentile_sorted(stats.samples_ns, 0.95);
+    } else {
+        std::vector<uint64_t> sorted_samples(stats.samples_ns);
+
+        std::sort(sorted_samples.begin(), sorted_samples.end());
+        stats.p50_ns = percentile_sorted(sorted_samples, 0.50);
+        stats.p95_ns = percentile_sorted(sorted_samples, 0.95);
+    }
     return stats;
 }
 

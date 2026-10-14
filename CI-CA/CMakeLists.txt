@@ -142,17 +142,33 @@ if(ENABLE_TEE_BRIDGE EQUAL 1)
         "${CMAKE_CURRENT_SOURCE_DIR}/../CI-TA")
     set(CONFINFER_CI_TA_SYNC_SCRIPT
         "${CONFINFER_CI_TA_DIR}/scripts/sync_to_optee_examples.sh")
-    set(CONFINFER_CI_TA_HOSTLIB_SCRIPT
-        "${CONFINFER_CI_TA_DIR}/scripts/build_hostlib.sh")
 
+    # CI-TA remains the source of truth. optee_examples is only the build and
+    # Buildroot installation mirror consumed by the FVP image build.
     add_custom_target(confinfer_tee_bridge_prepare
         COMMAND bash "${CONFINFER_CI_TA_SYNC_SCRIPT}"
-        COMMAND bash "${CONFINFER_CI_TA_HOSTLIB_SCRIPT}"
         WORKING_DIRECTORY "${CONFINFER_CI_TA_DIR}"
-        COMMENT "Syncing CI-TA sources and building libconfinfer_host.a for TEE bridge")
+        COMMENT "Syncing CI-TA sources for the TEE bridge")
+
+    if(TRUSTSPAN EQUAL 1)
+        set(CONFINFER_TRUSTSPAN_DIR
+            "${CONFINFER_REPO_ROOT}/CI/TrustSpan")
+        set(CONFINFER_TRUSTSPAN_RESYNC_SCRIPT
+            "${CONFINFER_TRUSTSPAN_DIR}/scripts/resync.sh")
+
+        # TrustSpan owns its Linux and OP-TEE integration files. Resync them
+        # before CI-TA is mirrored so one CA build prepares the complete stack.
+        add_custom_target(confinfer_trustspan_prepare
+            COMMAND bash "${CONFINFER_TRUSTSPAN_RESYNC_SCRIPT}"
+            WORKING_DIRECTORY "${CONFINFER_TRUSTSPAN_DIR}"
+            COMMENT "Resyncing TrustSpan Linux and OP-TEE integration")
+        add_dependencies(confinfer_tee_bridge_prepare
+            confinfer_trustspan_prepare)
+    endif()
 
     list(APPEND MAIN_SOURCES_CPP
-        "${CMAKE_CURRENT_SOURCE_DIR}/protocol/bridges/ExecBridge_TEE.cc")
+        "${CMAKE_CURRENT_SOURCE_DIR}/protocol/bridges/ExecBridge_TEE.cc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/protocol/bridges/ParallelWorkerPool.cc")
     list(APPEND MAIN_SOURCES_C
         "${CMAKE_CURRENT_SOURCE_DIR}/../CI-TA/host/confinfer_host.c"
         "${CMAKE_CURRENT_SOURCE_DIR}/../CI-TA/host/confinfer_host_internal.c")

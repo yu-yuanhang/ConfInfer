@@ -22,7 +22,8 @@ override RANLIB := $(BIN_DIR)/aarch64-linux-gnu-ranlib
 TEEC_EXPORT := $(SYSROOT)/usr
 ARTIFACT_DIR := $(REPO_ROOT)/.codex_build/1-optee-demo
 OUT_DIR := $(ARTIFACT_DIR)
-OBJS := $(OUT_DIR)/main.o
+SOURCES := main.cc $(wildcard tests/*.cc)
+OBJS := $(patsubst %.cc,$(OUT_DIR)/%.o,$(SOURCES))
 BINARY := $(OUT_DIR)/confinfer_demo
 DEPLOY_BINARY := $(TARGET_APP_DIR)/$(notdir $(BINARY))
 CONFINFER_LIB := $(TARGET_LIB_DIR)/libConfInfer.so
@@ -34,7 +35,8 @@ CPPFLAGS += -I$(CI_CA_DIR)/include/Kernel/core/ops
 CPPFLAGS += -I$(CI_TA_DIR)/host/include
 CPPFLAGS += -I$(CI_TA_DIR)/ta/include
 CPPFLAGS += -I$(TEEC_EXPORT)/include
-CXXFLAGS += -Wall -Wextra -O2 -std=c++20
+CPPFLAGS += -I$(REPO_ROOT)/CI/TrustSpan/linux/include/uapi/misc
+CXXFLAGS += -Wall -Wextra -O2 -std=c++20 -MMD -MP
 
 LDADD += $(CONFINFER_LIB)
 LDADD += -L$(TEEC_EXPORT)/lib -lteec -ldl -lpthread -lm
@@ -79,8 +81,11 @@ info:
 $(OUT_DIR):
 	mkdir -p $(OUT_DIR)
 
-$(OUT_DIR)/main.o: main.cc | $(OUT_DIR)
+$(OUT_DIR)/%.o: %.cc | $(OUT_DIR)
+	mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+
+-include $(OBJS:.o=.d)
 
 $(BINARY): check_confinfer_lib $(OBJS) | $(OUT_DIR)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LDADD)

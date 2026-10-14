@@ -9,6 +9,7 @@ namespace Kernel {
 namespace core {
 
 class Add;
+class Mul;
 class BiasAdd;
 class MatMul;
 class Concat;
@@ -32,6 +33,21 @@ public:
 
 private:
     FLOAT _alpha;
+};
+
+class Mul_L:
+virtual public Layer
+{
+friend class Mul;
+protected:
+    Mul_L() = delete;
+    ~Mul_L();
+    explicit Mul_L(OpSignature *opSignature);
+
+protected:
+    void makeParams(Params *params) override;
+    void makeOutputs() override;
+    UINT calcWorkspaceSize() override;
 };
 
 class BiasAdd_L:
@@ -107,6 +123,16 @@ public:
 
 private:
     FLOAT _alpha;
+};
+
+class Mul:
+virtual public OpSignature {
+public:
+    Mul();
+    ~Mul();
+
+    Layer &operator()() = delete;
+    Layer &operator()(Value_t &input, Value_t &other);
 };
 
 class BiasAdd:

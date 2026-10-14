@@ -83,3 +83,11 @@ const void *ta_backend_attr(const ta_layer_exec_ctx_t *ctx, size_t min_size)
     }
     return ctx->layer->attr.ptr;
 }
+
+void *ta_backend_workspace(const ta_layer_exec_ctx_t *ctx, size_t min_size)
+{
+    if (!ctx || !ctx->layer || min_size > ctx->layer->workspace_bytes) {
+        return NULL;
+    }
+    return ctx->layer->workspace;
+}

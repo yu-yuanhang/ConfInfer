@@ -2,6 +2,7 @@
 #define __EXEC_BRIDGE_TEE_H_CA__
 
 #include <confinfer_host.h>
+#include <bridges/ParallelWorkerPool.h>
 #include <image/ModelImage.h>
 
 #include <memory>
@@ -51,6 +52,15 @@ public:
                             confinfer_partition_id_t partition_id,
                             const ExecIOBlob& io_blob) = 0;
 
+    /* Each slot enters TEE once. Range distribution and synchronization are
+     * entirely resident in the trusted runtime. */
+    bool executePartitionParallel(
+        confinfer_model_id_t model_id,
+        confinfer_partition_id_t partition_id,
+        const ExecIOBlob& io_blob);
+    bool configureParallelWorkers(uint32_t requested, uint32_t *effective);
+    uint32_t parallelWorkerCount() const { return _parallel_worker_count; }
+
 protected:
     confinfer_teec_client_t *client() { return &_client; }
     const confinfer_teec_client_t *client() const { return &_client; }
@@ -58,11 +68,13 @@ protected:
     confinfer_model_id_t loadedModelId() const { return _loaded_model_id; }
     void markModelLoaded(confinfer_model_id_t model_id) { _loaded_model_id = model_id; }
     void clearLoadedModel() { _loaded_model_id = CONFINFER_INVALID_MODEL_ID; }
+    virtual ParallelWorkerPool *parallelWorkerPool() { return nullptr; }
 
 private:
     confinfer_teec_client_t _client;
     bool _opened;
     confinfer_model_id_t _loaded_model_id;
+    uint32_t _parallel_worker_count = 1;
 };
 
 class ExecBridge_TEE_Default final : public ExecBridge_TEE {
@@ -89,7 +101,7 @@ struct TrustSpanModelRegion {
 
 class ExecBridge_TEE_TrustSpan final : public ExecBridge_TEE {
 public:
-    ExecBridge_TEE_TrustSpan() = default;
+    ExecBridge_TEE_TrustSpan();
     // ExecBridge_TEE_TrustSpan 的析构函数 比较特殊
     // 关键是涉及到各种情况下 操作失败后 程序推出后 ree 侧驱动申请的物理页释放问题
     // 这个对应的生命周期的关系 思来想去还是 交给 Bridge 最合适
@@ -103,6 +115,8 @@ public:
                           const ExecIOBlob& io_blob) override;
 
 private:
+    ParallelWorkerPool *parallelWorkerPool() override { return &_worker_pool; }
+
     // 物理连续区属于 TrustSpan bridge 的传输资源
     // backend 仍只拥有通用的 ModelImage
     bool allocateRegion(size_t size);
@@ -131,6 +145,7 @@ private:
     bool cancelSecureRegion();
 
     TrustSpanModelRegion _model_region;
+    ParallelWorkerPool _worker_pool;
 };
 
 std::unique_ptr<ExecBridge_TEE> createCompiledTEEBridge();

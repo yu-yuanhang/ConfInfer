@@ -5,7 +5,7 @@
 #include <confinfer_ta_backend.h>
 #include <confinfer_ta_commands.h>
 #include <confinfer_ta_runtime.h>
-#include <pta_span.h>
+#include <confinfer_ta_span_client.h>
 
 #define CONFINFER_TA_MAX_STAGED_IMAGE_BYTES (2u * 1024u * 1024u)
 #define CONFINFER_TA_MAX_STAGED_EXEC_BYTES  (2u * 1024u * 1024u)
@@ -27,102 +27,6 @@ static ta_model_t *find_ready_model(confinfer_model_id_t model_id)
         return NULL;
     }
     return model;
-}
-
-// 两个本地辅助函数 span_map_image / span_release_image
-// 输入 REE 连续区的 phys_addr 与 region_size
-// 打开 Span PTA session
-// 调用 PTA_SPAN_CMD_PROTECT
-// PTA 先通过 TF-A 保护物理区，再映射到当前 ConfInfer TA
-// 返回 ta_vaddr 和实际 mapped_size
-static TEE_Result span_map_image(uint64_t phys_addr, uint64_t region_size,
-                                 uint64_t *ta_vaddr, uint64_t *mapped_size,
-                                 bool *region_released)
-{
-    TEE_TASessionHandle session = TEE_HANDLE_NULL;
-    TEE_UUID uuid = PTA_SPAN_UUID;
-    TEE_Param params[TEE_NUM_PARAMS] = { };
-    uint32_t origin = 0;
-    TEE_Result res = TEE_SUCCESS;
-    const uint32_t param_types =
-        TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
-                        TEE_PARAM_TYPE_VALUE_INPUT,
-                        TEE_PARAM_TYPE_VALUE_OUTPUT,
-                        TEE_PARAM_TYPE_VALUE_OUTPUT);
-
-    if (!phys_addr || !region_size || !ta_vaddr || !mapped_size ||
-        !region_released) {
-        return TEE_ERROR_BAD_PARAMETERS;
-    }
-
-    *region_released = false;
-
-    res = TEE_OpenTASession(&uuid, TEE_TIMEOUT_INFINITE, 0, NULL,
-                            &session, &origin);
-    if (res != TEE_SUCCESS) {
-        *region_released = true;
-        return res;
-    }
-
-    params[0].value.a = (uint32_t)(phys_addr >> 32);
-    params[0].value.b = (uint32_t)phys_addr;
-    params[1].value.a = (uint32_t)(region_size >> 32);
-    params[1].value.b = (uint32_t)region_size;
-    res = TEE_InvokeTACommand(session, TEE_TIMEOUT_INFINITE,
-                              PTA_SPAN_CMD_PROTECT, param_types,
-                              params, &origin);
-    if (res == TEE_SUCCESS &&
-        params[2].value.a == PTA_SPAN_PROTECT_REGION_RELEASED &&
-        params[2].value.b == 0 && params[3].value.a == 0 &&
-        params[3].value.b == 0) {
-        *region_released = true;
-        res = TEE_ERROR_GENERIC;
-    } else if (res == TEE_SUCCESS) {
-        *ta_vaddr = ((uint64_t)params[2].value.a << 32) | params[2].value.b;
-        *mapped_size = ((uint64_t)params[3].value.a << 32) | params[3].value.b;
-    }
-
-    TEE_CloseTASession(session);
-    return res;
-}
-
-// 输入此前得到的 ta_vaddr 与 mapped_size
-// 调用 PTA_SPAN_CMD_RELEASE
-// PTA 先解除当前 ConfInfer TA 的虚拟映射
-// 再通过 TF-A 撤销该物理区的 TZC 保护
-// 此处不处理 REE 或 Linux 侧的物理页释放
-static TEE_Result span_release_image(uint64_t ta_vaddr, uint64_t mapped_size)
-{
-    TEE_TASessionHandle session = TEE_HANDLE_NULL;
-    TEE_UUID uuid = PTA_SPAN_UUID;
-    TEE_Param params[TEE_NUM_PARAMS] = { };
-    uint32_t origin = 0;
-    TEE_Result res = TEE_SUCCESS;
-    const uint32_t param_types =
-        TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INPUT,
-                        TEE_PARAM_TYPE_VALUE_INPUT,
-                        TEE_PARAM_TYPE_NONE,
-                        TEE_PARAM_TYPE_NONE);
-
-    if (!ta_vaddr || !mapped_size) {
-        return TEE_ERROR_BAD_PARAMETERS;
-    }
-
-    res = TEE_OpenTASession(&uuid, TEE_TIMEOUT_INFINITE, 0, NULL,
-                            &session, &origin);
-    if (res != TEE_SUCCESS) {
-        return res;
-    }
-
-    params[0].value.a = (uint32_t)(ta_vaddr >> 32);
-    params[0].value.b = (uint32_t)ta_vaddr;
-    params[1].value.a = (uint32_t)(mapped_size >> 32);
-    params[1].value.b = (uint32_t)mapped_size;
-    res = TEE_InvokeTACommand(session, TEE_TIMEOUT_INFINITE,
-                              PTA_SPAN_CMD_RELEASE, param_types,
-                              params, &origin);
-    TEE_CloseTASession(session);
-    return res;
 }
 
 static void reset_prepare_image_upload(confinfer_ta_session_t *session)
@@ -153,78 +57,50 @@ static void reset_exec_partition_upload(confinfer_ta_session_t *session)
     session->exec_partition_upload.partition_id = CONFINFER_INVALID_PARTITION_ID;
 }
 
-static TEE_Result load_partition_inputs(ta_partition_t *part,
-                                        const uint8_t *input_blob,
-                                        uint32_t input_blob_size)
+void confinfer_ta_session_reset(void *sess_ctx)
 {
-    uint32_t i = 0;
-    const uint8_t *cursor = input_blob;
-    uint32_t seen = 0;
+    confinfer_ta_session_t *session = as_session(sess_ctx);
 
-    if (!part || (input_blob_size > 0 && !input_blob)) {
-        return TEE_ERROR_BAD_PARAMETERS;
+    if (!session) {
+        return;
     }
+    if (session->worker_region_handle) {
+        ta_model_t *model = ta_model_find(session->worker_model_id);
 
-    for (i = 0; i < part->value_count; ++i) {
-        ta_value_t *value = &part->values[i];
-        uint32_t byte_size = 0;
-
-        if (!(value->role_flags & TA_VALUE_ROLE_INPUT)) {
-            continue;
+        (void)confinfer_span_detach_model_image(
+            session->worker_region_handle);
+        if (model) {
+            ta_model_release(model);
         }
-        if (!value->data.ptr) {
-            return TEE_ERROR_BAD_STATE;
-        }
-        byte_size = value->data.byte_size;
-        if (byte_size > input_blob_size) {
-            return TEE_ERROR_BAD_PARAMETERS;
-        }
-        if (byte_size > 0) {
-            TEE_MemMove(value->data.ptr, cursor, byte_size);
-            cursor += byte_size;
-            input_blob_size -= byte_size;
-        }
-        seen += 1;
+        session->worker_region_handle = 0;
+        session->worker_model_id = CONFINFER_INVALID_MODEL_ID;
     }
-    return (input_blob_size == 0 && seen == part->input_count) ?
-        TEE_SUCCESS : TEE_ERROR_BAD_PARAMETERS;
+    reset_prepare_image_upload(session);
+    reset_exec_partition_upload(session);
 }
 
-static TEE_Result store_partition_outputs(const ta_partition_t *part,
-                                          uint8_t *output_blob,
-                                          uint32_t output_blob_size)
+static TEE_Result validate_partition_request(
+    confinfer_model_id_t model_id,
+    confinfer_partition_id_t partition_id,
+    uint32_t input_count,
+    uint32_t output_count,
+    ta_partition_t **partition)
 {
-    uint32_t i = 0;
-    uint8_t *cursor = output_blob;
-    uint32_t seen = 0;
+    ta_model_t *model = find_ready_model(model_id);
+    ta_partition_t *part = NULL;
 
-    if (!part || (output_blob_size > 0 && !output_blob)) {
+    if (!model) {
+        return TEE_ERROR_ITEM_NOT_FOUND;
+    }
+    part = ta_model_find_partition(model, partition_id);
+    if (!part) {
+        return TEE_ERROR_ITEM_NOT_FOUND;
+    }
+    if (part->input_count != input_count || part->output_count != output_count) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
-
-    for (i = 0; i < part->value_count; ++i) {
-        ta_value_t *value = &part->values[i];
-        uint32_t byte_size = 0;
-
-        if (!(value->role_flags & TA_VALUE_ROLE_OUTPUT)) {
-            continue;
-        }
-        if (!value->data.ptr) {
-            return TEE_ERROR_BAD_STATE;
-        }
-        byte_size = value->data.byte_size;
-        if (byte_size > output_blob_size) {
-            return TEE_ERROR_BAD_PARAMETERS;
-        }
-        if (byte_size > 0) {
-            TEE_MemMove(cursor, value->data.ptr, byte_size);
-            cursor += byte_size;
-            output_blob_size -= byte_size;
-        }
-        seen += 1;
-    }
-    return (output_blob_size == 0 && seen == part->output_count) ?
-        TEE_SUCCESS : TEE_ERROR_BAD_PARAMETERS;
+    if (partition) *partition = part;
+    return TEE_SUCCESS;
 }
 
 static TEE_Result execute_partition_once(confinfer_model_id_t model_id,
@@ -242,12 +118,12 @@ static TEE_Result execute_partition_once(confinfer_model_id_t model_id,
 
     model = find_ready_model(model_id);
     if (!model) {
-        return TEE_ERROR_ITEM_NOT_FOUND;
+        return TEE_ERROR_BAD_STATE;
     }
 
     part = ta_model_find_partition(model, partition_id);
     if (!part) {
-        return TEE_ERROR_ITEM_NOT_FOUND;
+        return TEE_ERROR_BAD_STATE;
     }
     if (part->input_count != input_count || part->output_count != output_count) {
         return TEE_ERROR_BAD_PARAMETERS;
@@ -259,12 +135,13 @@ static TEE_Result execute_partition_once(confinfer_model_id_t model_id,
      * 在引入更复杂的 buffer 共享策略前
      * 这能让 backend 契约保持简单
      */
-    res = load_partition_inputs(part, input_blob, input_bytes);
+    res = ta_runtime_import_partition_inputs(part, input_blob, input_bytes);
     if (res == TEE_SUCCESS) {
         res = ta_backend_execute_partition(ta_backend_default(), model, part);
     }
     if (res == TEE_SUCCESS) {
-        res = store_partition_outputs(part, output_blob, output_bytes);
+        res = ta_runtime_export_partition_outputs(part, output_blob,
+                                                  output_bytes);
     }
     return res;
 }
@@ -319,9 +196,10 @@ TEE_Result confinfer_ta_prepare_model_image(void *sess_ctx,
 
 // 检查协议请求
 // -> 确认模型尚未加载
-// -> 调用 span_map_image
+// -> 调用共享 CREATE_PROTECT
 // -> 检查 PTA 返回的地址和映射范围
-// -> ta_model_attach_image
+// -> ta_model_attach_image 完成校验、runtime 展开和参数 packing
+// -> 调用 FREEZE_LAYOUT 将 static span 降为只读
 // -> 返回 prepare response
 // 其中 ta_model_attach_image 只解析并建立 runtime 视图
 // image_data 直接指向 ta_vaddr 不会执行 TEE_Malloc 或 TEE_MemMove 复制整块模型 Image
@@ -337,16 +215,20 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
     const confinfer_prepare_model_image_trustspan_req_t *req = NULL;
     confinfer_prepare_model_image_rsp_t *rsp = NULL;
     ta_model_t *model = NULL;
+    const confinfer_model_image_header_t *image_header = NULL;
     uint64_t ta_vaddr = 0;
     uint64_t mapped_size = 0;
+    uint32_t span_handle = 0;
     bool region_released = true;
     TEE_Result res = TEE_SUCCESS;
+    const char *failure_stage = "request validation";
 
     (void)sess_ctx;
 
     if (param_types != exp_param_types ||
         params[0].memref.size != sizeof(*req) ||
         params[1].memref.size < sizeof(*rsp)) {
+        EMSG("TrustSpan prepare rejected command parameters");
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
@@ -355,8 +237,9 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
     rsp = (confinfer_prepare_model_image_rsp_t *)params[1].memref.buffer;
     if (!req || !rsp || req->version != CONFINFER_PROTOCOL_VERSION ||
         req->model_id == CONFINFER_INVALID_MODEL_ID || !req->image_size ||
-        !req->phys_addr || req->region_size < req->image_size ||
+        !req->phys_addr || req->region_size != req->image_size ||
         (uint64_t)(size_t)req->region_size != req->region_size) {
+        EMSG("TrustSpan prepare rejected request");
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
@@ -364,38 +247,73 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
     rsp->version = CONFINFER_PROTOCOL_VERSION;
     rsp->model_id = req->model_id;
 
+    failure_stage = "model ensure";
     res = ta_model_ensure(req->model_id, &model);
-    if (res == TEE_SUCCESS && model->image_data) {
+    if (res == TEE_SUCCESS && (model->image_data || model->span_handle)) {
+        failure_stage = "model already attached";
         res = TEE_ERROR_BAD_STATE;
-        region_released = false;
     }
     if (res == TEE_SUCCESS) {
-        region_released = false;
-        res = span_map_image(req->phys_addr, req->region_size,
-                             &ta_vaddr, &mapped_size, &region_released);
+        failure_stage = "Span shared create and map";
+        res = confinfer_span_create_model_image(req->phys_addr, req->region_size,
+                                                &ta_vaddr, &span_handle,
+                                                &region_released);
+        mapped_size = req->region_size;
     }
     if (res == TEE_SUCCESS &&
         (!ta_vaddr || mapped_size < req->image_size ||
          (uint64_t)(size_t)mapped_size != mapped_size)) {
+        failure_stage = "Span mapping bounds";
         res = TEE_ERROR_BAD_FORMAT;
     }
     if (res == TEE_SUCCESS) {
+        failure_stage = "ModelImage attach";
         res = ta_model_attach_image(model, (void *)(uintptr_t)ta_vaddr,
                                     req->image_size, (size_t)mapped_size);
     }
+    if (res == TEE_SUCCESS) {
+        image_header = ta_model_image_header(model);
+        model->span_handle = span_handle;
+        failure_stage = "Span static/runtime freeze";
+        if (!image_header) {
+            res = TEE_ERROR_BAD_FORMAT;
+        } else {
+            res = confinfer_span_freeze_model_layout(
+                span_handle, image_header->static_span_size,
+                image_header->runtime_span_offset, image_header->runtime_span_size);
+        }
+    }
     // 若 PTA 映射已成功 但 Image 校验或 runtime 展开失败
     // 仍必须执行完整 release 撤销映射和 TZC 保护
-    if (res != TEE_SUCCESS && ta_vaddr) {
-        if (span_release_image(ta_vaddr, mapped_size) == TEE_SUCCESS) {
+    if (res != TEE_SUCCESS && span_handle) {
+        const TEE_Result release_res = confinfer_span_release_model_image(span_handle);
+
+        if (release_res == TEE_SUCCESS) {
             region_released = true;
+            if (model) {
+                ta_model_release(model);
+                model = NULL;
+            }
+        } else {
+            if (model) {
+                model->span_handle = span_handle;
+            }
+            EMSG("TrustSpan prepare release failed: res=0x%x", release_res);
         }
     }
 
     rsp->status = (res == TEE_SUCCESS) ? CONFINFER_STATUS_OK :
                                          CONFINFER_STATUS_BAD_REQUEST;
     rsp->loaded_image_size = (res == TEE_SUCCESS) ? req->image_size : 0;
+    rsp->region_handle = (res == TEE_SUCCESS) ? span_handle : 0;
     if (res != TEE_SUCCESS && region_released) {
         rsp->flags |= CONFINFER_PREPARE_MODEL_IMAGE_RSP_FLAG_REGION_RELEASED;
+    }
+    if (res != TEE_SUCCESS) {
+        EMSG("TrustSpan prepare failed at %s: res=0x%x model_id=%u image_size=%u "
+             "mapped_size=%llu region_released=%u",
+             failure_stage, res, req->model_id, req->image_size,
+             (unsigned long long)mapped_size, region_released);
     }
     params[1].memref.size = sizeof(*rsp);
     return res;
@@ -585,8 +503,6 @@ TEE_Result confinfer_ta_exec_partition(void *sess_ctx,
     confinfer_exec_partition_rsp_t *rsp = NULL;
     TEE_Result res = TEE_SUCCESS;
 
-    (void)sess_ctx;
-
     if (param_types != exp_param_types ||
         params[0].memref.size != sizeof(*req) ||
         params[3].memref.size < sizeof(*rsp)) {
@@ -608,14 +524,21 @@ TEE_Result confinfer_ta_exec_partition(void *sess_ctx,
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
-    res = execute_partition_once(req->model_id,
-                                 req->partition_id,
-                                 req->input_count,
-                                 req->output_count,
-                                 input_blob,
-                                 req->input_bytes,
-                                 output_blob,
-                                 req->output_bytes);
+    res = validate_partition_request(req->model_id,
+                                          req->partition_id,
+                                          req->input_count,
+                                          req->output_count,
+                                          NULL);
+    if (res == TEE_SUCCESS) {
+        res = execute_partition_once(req->model_id,
+                                     req->partition_id,
+                                     req->input_count,
+                                     req->output_count,
+                                     input_blob,
+                                     req->input_bytes,
+                                     output_blob,
+                                     req->output_bytes);
+    }
 
     TEE_MemFill(rsp, 0, sizeof(*rsp));
     rsp->version = CONFINFER_PROTOCOL_VERSION;
@@ -644,6 +567,7 @@ TEE_Result confinfer_ta_exec_partition_begin(void *sess_ctx,
                         TEE_PARAM_TYPE_NONE);
     const confinfer_exec_partition_begin_req_t *req = NULL;
     confinfer_exec_partition_begin_rsp_t *rsp = NULL;
+    TEE_Result res = TEE_SUCCESS;
 
     if (!session) {
         return TEE_ERROR_BAD_STATE;
@@ -665,11 +589,23 @@ TEE_Result confinfer_ta_exec_partition_begin(void *sess_ctx,
         req->total_output_bytes > CONFINFER_TA_MAX_STAGED_EXEC_BYTES) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
+    if (upload->state != CONFINFER_EXEC_UPLOAD_IDLE) {
+        return TEE_ERROR_BAD_STATE;
+    }
 
     reset_exec_partition_upload(session);
+    res = validate_partition_request(req->model_id,
+                                          req->partition_id,
+                                          req->input_count,
+                                          req->output_count,
+                                          NULL);
+    if (res != TEE_SUCCESS) {
+        return res;
+    }
     if (req->total_input_bytes > 0) {
         upload->input_buffer = TEE_Malloc(req->total_input_bytes, TEE_MALLOC_FILL_ZERO);
         if (!upload->input_buffer) {
+            reset_exec_partition_upload(session);
             return TEE_ERROR_OUT_OF_MEMORY;
         }
     }
@@ -687,6 +623,7 @@ TEE_Result confinfer_ta_exec_partition_begin(void *sess_ctx,
     upload->output_count = req->output_count;
     upload->total_input_bytes = req->total_input_bytes;
     upload->total_output_bytes = req->total_output_bytes;
+    upload->state = CONFINFER_EXEC_UPLOAD_INPUT;
 
     TEE_MemFill(rsp, 0, sizeof(*rsp));
     rsp->version = CONFINFER_PROTOCOL_VERSION;
@@ -725,6 +662,9 @@ TEE_Result confinfer_ta_exec_partition_input_chunk(void *sess_ctx,
     req = (const confinfer_exec_partition_input_chunk_req_t *)params[0].memref.buffer;
     chunk_data = (const uint8_t *)params[1].memref.buffer;
     rsp = (confinfer_exec_partition_input_chunk_rsp_t *)params[2].memref.buffer;
+    if (upload->state != CONFINFER_EXEC_UPLOAD_INPUT) {
+        return TEE_ERROR_BAD_STATE;
+    }
     if (!req || !rsp ||
         req->version != CONFINFER_PROTOCOL_VERSION ||
         req->model_id != upload->model_id ||
@@ -781,6 +721,9 @@ TEE_Result confinfer_ta_exec_partition_run(void *sess_ctx,
 
     req = (const confinfer_exec_partition_run_req_t *)params[0].memref.buffer;
     rsp = (confinfer_exec_partition_rsp_t *)params[1].memref.buffer;
+    if (upload->state != CONFINFER_EXEC_UPLOAD_INPUT) {
+        return TEE_ERROR_BAD_STATE;
+    }
     if (!req || !rsp ||
         req->version != CONFINFER_PROTOCOL_VERSION ||
         req->model_id != upload->model_id ||
@@ -793,6 +736,7 @@ TEE_Result confinfer_ta_exec_partition_run(void *sess_ctx,
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
+    upload->state = CONFINFER_EXEC_UPLOAD_RUNNING;
     res = execute_partition_once(req->model_id,
                                  req->partition_id,
                                  req->input_count,
@@ -803,7 +747,8 @@ TEE_Result confinfer_ta_exec_partition_run(void *sess_ctx,
                                  upload->total_output_bytes);
 
     upload->produced_output_bytes = (res == TEE_SUCCESS) ? upload->total_output_bytes : 0;
-    upload->run_completed = (res == TEE_SUCCESS) ? 1u : 0u;
+    upload->state = (res == TEE_SUCCESS) ? CONFINFER_EXEC_UPLOAD_OUTPUT_READY :
+                                            CONFINFER_EXEC_UPLOAD_FAILED;
 
     TEE_MemFill(rsp, 0, sizeof(*rsp));
     rsp->version = CONFINFER_PROTOCOL_VERSION;
@@ -847,11 +792,13 @@ TEE_Result confinfer_ta_exec_partition_output_chunk(void *sess_ctx,
     req = (const confinfer_exec_partition_output_chunk_req_t *)params[0].memref.buffer;
     chunk_data = (uint8_t *)params[1].memref.buffer;
     rsp = (confinfer_exec_partition_output_chunk_rsp_t *)params[2].memref.buffer;
+    if (upload->state != CONFINFER_EXEC_UPLOAD_OUTPUT_READY) {
+        return TEE_ERROR_BAD_STATE;
+    }
     if (!req || !rsp ||
         req->version != CONFINFER_PROTOCOL_VERSION ||
         req->model_id != upload->model_id ||
         req->partition_id != upload->partition_id ||
-        !upload->run_completed ||
         req->total_output_bytes != upload->produced_output_bytes ||
         req->chunk_offset > upload->produced_output_bytes ||
         req->chunk_size > upload->produced_output_bytes - req->chunk_offset ||
@@ -894,6 +841,10 @@ TEE_Result confinfer_ta_exec_partition_end(void *sess_ctx,
     }
 
     req = (const confinfer_exec_partition_end_req_t *)params[0].memref.buffer;
+    if (session->exec_partition_upload.state == CONFINFER_EXEC_UPLOAD_IDLE ||
+        session->exec_partition_upload.state == CONFINFER_EXEC_UPLOAD_RUNNING) {
+        return TEE_ERROR_BAD_STATE;
+    }
     if (!req ||
         req->version != CONFINFER_PROTOCOL_VERSION ||
         req->model_id != session->exec_partition_upload.model_id ||
@@ -917,8 +868,6 @@ TEE_Result confinfer_ta_unload_model(void *sess_ctx,
     const confinfer_unload_model_req_t *req = NULL;
     confinfer_unload_model_rsp_t *rsp = NULL;
     ta_model_t *model = NULL;
-
-    (void)sess_ctx;
 
     if (param_types != exp_param_types ||
         params[0].memref.size != sizeof(*req) ||
@@ -945,12 +894,18 @@ TEE_Result confinfer_ta_unload_model(void *sess_ctx,
         return TEE_SUCCESS;
     }
 
+    (void)sess_ctx;
+    if (!ta_model_invocations_are_quiescent(model)) {
+        rsp->status = CONFINFER_STATUS_NOT_READY;
+        params[1].memref.size = sizeof(*rsp);
+        return TEE_ERROR_BUSY;
+    }
+
     // confinfer_ta_unload_model 现在区分两类 Image：
     // - image_owned == 1：默认 bridge 上传的 Image 由 runtime 内部 TEE_Free
-    // - image_owned == 0：TrustSpan Image 先完成 span_release_image 再执行 ta_model_release
-    if (!model->image_owned && model->image_data) {
-        TEE_Result res = span_release_image((uint64_t)(uintptr_t)model->image_data,
-                                            model->image_mapping_size);
+    // - span_handle != 0：TrustSpan Image 先完成 RELEASE_SHARED 再销毁 runtime 视图
+    if (model->span_handle) {
+        TEE_Result res = confinfer_span_release_model_image(model->span_handle);
 
         if (res != TEE_SUCCESS) {
             rsp->status = CONFINFER_STATUS_BAD_REQUEST;

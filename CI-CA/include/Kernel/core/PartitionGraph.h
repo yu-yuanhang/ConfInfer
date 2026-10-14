@@ -10,7 +10,10 @@ namespace core {
 
 struct PartitionBuildOptions {
     PartitionBuildOptions()
-        : allowBranchMerge(false),
+        /* A branch inside one execution domain is part of the same backend
+         * runtime. Splitting it would create redundant remote invocations and
+         * worker barriers for residual and dense graphs. */
+        : allowBranchMerge(true),
           allowMultiIO(true),
           singleDomainOnly(true),
           maxLayers(INVALID_VALUE_U),

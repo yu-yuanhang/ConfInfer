@@ -54,6 +54,7 @@ Usage:
 Description:
   Source of truth:  CI/ConfInfer/CI-TA
   Sync target:      optee_examples/CI-TA
+  The target is an exact mirror of the listed source files. Stale files are removed.
 
 Options:
   --check   only print the source/target paths and compare the tracked sync set
@@ -129,7 +130,21 @@ collect_dir_files() {
     local dir="$1"
     (
         cd "$CI_TA_DIR/$dir"
-        find . -type f ! -path './build/*' ! -path './out/*' | sort
+        # TA dev kit 会在源码目录旁生成对象文件和签名二进制。
+        # 镜像目录只保留源码，确保部署时使用显式构建的 TA，
+        # 而不是意外残留的旧产物。
+        find . -type f \
+            ! -path './build/*' \
+            ! -path './out/*' \
+            ! -name '*.a' \
+            ! -name '*.o' \
+            ! -name '*.ta' \
+            ! -name '*.elf' \
+            ! -name '*.stripped.elf' \
+            ! -name '*.dmp' \
+            ! -name '*.map' \
+            ! -name '*.cmd' \
+            ! -name '*.d' | sort
     ) | sed "s#^\./#$dir/#"
 }
 
@@ -144,7 +159,7 @@ collect_all_files() {
     done
 }
 
-report_stale_files() {
+remove_stale_files() {
     local expected_list actual_list rel
     expected_list="$(mktemp)"
     actual_list="$(mktemp)"
@@ -160,9 +175,20 @@ report_stale_files() {
     while IFS= read -r rel; do
         [ -n "$rel" ] || continue
         if ! grep -Fxq "$rel" "$expected_list"; then
-            echo "[stale]   $rel"
+            if [ "$CHECK_ONLY" -eq 1 ]; then
+                echo "[stale]   $rel"
+            else
+                rm -f "$TARGET_DIR/$rel"
+                echo "[remove]  $rel"
+            fi
         fi
     done < "$actual_list"
+
+    if [ "$CHECK_ONLY" -eq 0 ]; then
+        for dir in "${SYNC_DIRS[@]}"; do
+            find "$TARGET_DIR/$dir" -depth -type d -empty -exec rmdir {} \; 2>/dev/null || true
+        done
+    fi
 }
 
 for rel in "${TOP_FILES[@]}"; do
@@ -178,7 +204,7 @@ $(collect_dir_files "$dir")
 EOF
 done
 
-report_stale_files
+remove_stale_files
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
     echo "CI-TA sync check completed."

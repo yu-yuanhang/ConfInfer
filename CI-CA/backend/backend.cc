@@ -42,6 +42,10 @@ void bind_cpu_exec(Layer* layer, LayerType type) {
             cpu::prepare_add(layer);
             layer->setExec(cpu::execute_add);
             break;
+        case LayerType::MUL:
+            cpu::prepare_mul(layer);
+            layer->setExec(cpu::execute_mul);
+            break;
         case LayerType::BIASADD:
             cpu::prepare_biasadd(layer);
             layer->setExec(cpu::execute_biasadd);

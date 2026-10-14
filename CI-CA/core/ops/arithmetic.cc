@@ -4,10 +4,12 @@ namespace Kernel {
 namespace core {
 
 Add_L::~Add_L() {}
+Mul_L::~Mul_L() {}
 BiasAdd_L::~BiasAdd_L() {}
 MatMul_L::~MatMul_L() {}
 Concat_L::~Concat_L() {}
 Add::~Add() {}
+Mul::~Mul() {}
 BiasAdd::~BiasAdd() {}
 MatMul::~MatMul() {}
 Concat::~Concat() {}
@@ -25,6 +27,9 @@ void require_same_shape(const DataShape_t& lhs, const DataShape_t& rhs, const ch
 Add_L::Add_L(FLOAT alpha, OpSignature *opSignature):
     Layer(LayerType::ADD, opSignature),
     _alpha(alpha) {}
+
+Mul_L::Mul_L(OpSignature *opSignature):
+    Layer(LayerType::MUL, opSignature) {}
 
 BiasAdd_L::BiasAdd_L(UINT size, INT dim, OpSignature *opSignature):
     Layer(LayerType::BIASADD, opSignature),
@@ -59,6 +64,33 @@ void Add_L::makeOutputs() {
 }
 
 UINT Add_L::calcWorkspaceSize() { return 0; }
+
+void Mul_L::makeParams(Params *params) {
+    (void)params;
+}
+
+void Mul_L::makeOutputs() {
+    EXIT_ERROR_CHECK_NE(2, _inputs.size(), "Mul expects two inputs");
+    Value_t* input = _inputs[0];
+    Value_t* other = _inputs[1];
+    EXIT_ERROR_CHECK_EQ(nullptr, input, "Mul input is nullptr");
+    EXIT_ERROR_CHECK_EQ(nullptr, other, "Mul other is nullptr");
+    require_same_shape(input->data.shape, other->data.shape, "Mul input shape mismatch");
+
+    std::unique_ptr<Value_t> out =
+        std::make_unique<Value_t>(PARAM_INTERMEDIATE | PARAM_OWN_DATA);
+    out->copyDescFrom(*input);
+    out->data.flags = PARAM_INTERMEDIATE | PARAM_OWN_DATA;
+    out->data.ptr = new(std::nothrow) char[out->data.shape.size * out->data.getTypeSize()];
+    EXIT_ERROR_CHECK_EQ(nullptr, out->data.ptr, "Mul output allocation failed");
+    out->producer = this;
+    out->output_index = 0;
+    out->kind = OutputKind::Default;
+    _outputs.clear();
+    _outputs.push_back(std::move(out));
+}
+
+UINT Mul_L::calcWorkspaceSize() { return 0; }
 
 void BiasAdd_L::makeParams(Params *params) {
     EXIT_ERROR_CHECK_EQ(nullptr, params, "Params is nullptr");
@@ -223,6 +255,16 @@ Add::Add(FLOAT alpha):
 
 Layer &Add::operator()(Value_t &input, Value_t &other) {
     Layer *l = (Layer *) new(std::nothrow) Add_L(_alpha, this);
+    EXIT_ERROR_CHECK_EQ(l, nullptr, "(new) heap allocation failed");
+    dealParams(l);
+    _layers.push_back(l);
+    return l->link(input, other);
+}
+
+Mul::Mul(): OpSignature(LayerType::MUL) {}
+
+Layer &Mul::operator()(Value_t &input, Value_t &other) {
+    Layer *l = (Layer *) new(std::nothrow) Mul_L(this);
     EXIT_ERROR_CHECK_EQ(l, nullptr, "(new) heap allocation failed");
     dealParams(l);
     _layers.push_back(l);

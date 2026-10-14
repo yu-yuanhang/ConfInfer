@@ -1,142 +1,87 @@
 #include <iostream>
-#include <vector>
+#include <cstring>
+#include "tests/test_support.h"
 
-#include <core/Network.h>
-#include <ops.h>
-#include <trustinfer.h>
+int main(int argc, char **argv)
+{
+    using namespace confinfer_demo;
+    struct Test {
+        const char *number;
+        const char *description;
+        void (*run)();
+    };
+    /*
+     * 现场测试只输入数字，避免在串口环境中手工输入长参数。
+     * 11: 已完成的基础网络、Linear、融合路径性能及数值一致性测试。
+     * 22: Conv2d reference 与 dynamic data 数值 oracle 测试。
+     * 33: 校验 TEE 是否拒绝被篡改的 Conv2d 几何信息。
+     * 44: 校验连续 Conv2d 是否复用可信 NHWC 中间数据。
+     * 55: 阶段 5.0 TrustSpan 共享映射和生命周期测试。
+     * 66: 仅运行 controller/worker 并发销毁回收测试。
+     * 77: ModelImage 两段布局和权限冻结回归。
+     * 88: v1.21 compute/range/tile 契约与拒绝测试。
+     * 99: Linear/Linear+ReLU 顺序 range 数值测试。
+     * 111: Conv setup/compute 顺序 range 数值测试。
+     * 122: TEE 驻留 range/tile 并行数值测试。
+     * 133: 阶段 5.5.3 并行 Linear/Conv/setup/NHWC 数值回归。
+     * 144: 阶段 5.6 8-128 MiB TrustSpan 容量与边界回归。
+     * 155: 阶段 5.7 1/2/4 execution slots 数值与调度基线。
+     * 166: 当前已实现算子的综合模型 reference/dynamic/parallel 回归。
+     * 177: 阶段 6.0 中型模型 1/2/4 slots 数值与性能基线。
+     * 001-004: 阶段 6.5 四种代表性视觉骨干端到端模型测试。
+     */
+    const Test tests[] = {
+        { "11", "profile benchmark", run_profile_benchmark },
+        { "22", "Conv2d numerical oracle", run_conv_oracle_tests }, // Indirection 为了优化 Conv2d 执行路径增加的地址访问机制
+        { "33", "Conv2d geometry rejection", run_conv_geometry_rejection_test },    // prepare 阶段 tee Load 检查 Image 合法性
+        { "44", "Conv2d NHWC chain reuse", run_conv_nhwc_chain_oracle },    // 两个连续 Conv2d 之间的中间 activation 以 NHWC 形式复用
+        { "55", "parallel platform lifecycle", run_parallel_platform_tests },
+        { "66", "parallel concurrent destroy",
+          run_parallel_platform_concurrent_destroy_test },
+        { "77", "ModelImage two-span layout",
+          run_model_image_layout_test },
+        { "88", "ModelImage v1.21 compute range contract",
+          run_compute_range_contract_test },
+        { "99", "Linear sequential range oracle",
+          run_linear_range_oracle },
+        { "111", "Conv2d sequential setup/compute range oracle",
+          run_conv_range_oracle },
+        { "122", "TEE-resident range/tile parallel oracle",
+          run_parallel_invocation_oracle },
+        { "133", "parallel numerical regression",
+          run_parallel_numeric_regression },
+        { "144", "large ModelImage capacity baseline",
+          run_large_model_image_capacity_tests },
+        { "155", "configurable execution slots baseline",
+          run_parallel_slot_scaling_regression },
+        { "166", "mixed supported-operator model regression",
+          run_comprehensive_model_regression },
+        { "177", "medium model performance baseline",
+          run_medium_model_performance_baseline },
+        { "001", "VGG-Tiny sequential backbone", run_model_001_vgg_tiny },
+        { "002", "MobileNetV1-S depthwise backbone",
+          run_model_002_mobilenet_v1_s },
+        { "003", "ResNet18-S residual backbone", run_model_003_resnet18_s },
+        { "004", "DenseNet121-S dense backbone",
+          run_model_004_densenet121_s },
+    };
 
-using namespace Kernel;
-using namespace Kernel::core;
-
-namespace {
-
-const char *exec_domain_name(ExecutionDomain domain) {
-    switch (domain) {
-    case ExecutionDomain::ED_CPU_REE:
-        return "cpu_ree";
-    case ExecutionDomain::ED_CPU_TEE:
-        return "cpu_tee";
-    case ExecutionDomain::ED_DEFAULT:
-    default:
-        return "default";
-    }
-}
-
-bool is_boundary_layer(const Layer *layer) {
-    if (nullptr == layer) {
-        return false;
-    }
-    return layer->type() == LayerType::GRAPH_INPUT ||
-           layer->type() == LayerType::GRAPH_OUTPUT;
-}
-
-bool has_compute_layer(const ExecPartition& part) {
-    for (Layer *layer : part.layers()) {
-        if (!is_boundary_layer(layer)) {
-            return true;
+    if (argc == 2) {
+        for (const Test& test : tests) {
+            if (std::strcmp(argv[1], test.number) == 0) {
+                try {
+                    test.run();
+                    return 0;
+                } catch (const std::exception& error) {
+                    std::cerr << "[test] FAILED: " << error.what() << '\n';
+                    return 1;
+                }
+            }
         }
     }
-    return false;
-}
-
-void print_partition_summary(const Network& network) {
-    const PartitionGraph& part_graph = network.partGraph();
-    const std::vector<ExecPartition>& parts = part_graph.parts();
-
-    std::cout << "[partition] count: " << parts.size() << std::endl;
-    for (const ExecPartition& part : parts) {
-        std::cout << "  part[" << part.id() << "]"
-                  << " domain=" << exec_domain_name(part.domain())
-                  << " layers=" << part.layers().size()
-                  << " inputs=" << part.inputs().size()
-                  << " outputs=" << part.outputs().size()
-                  << " internals=" << part.internals().size()
-                  << std::endl;
-    }
-}
-
-void validate_plan(const Network& network) {
-    const std::vector<ExecPartition>& parts = network.partGraph().parts();
-
-    EXIT_ERROR_CHECK_EQ(true, parts.empty(), "ExecPartition list is empty");
-    EXIT_ERROR_CHECK_EQ(false,
-                        EXECUTOR->supports(ExecutionDomain::ED_CPU_TEE),
-                        "TEE execution backend is not installed");
-
-    UINT tee_parts = 0;
-    UINT compute_parts = 0;
-    for (const ExecPartition& part : parts) {
-        if (has_compute_layer(part)) {
-            ++compute_parts;
-        }
-        if (part.domain() == ExecutionDomain::ED_CPU_TEE) {
-            ++tee_parts;
-        }
-    }
-
-    EXIT_ERROR_CHECK_NE(2u, compute_parts,
-                        "Expected exactly 2 compute partitions: REE + TEE");
-    EXIT_ERROR_CHECK_NE(1u, tee_parts, "Expected exactly 1 TEE partition");
-}
-
-} // namespace
-
-int main() {
-
-    Conv2d conv(1, 2, {3, 3}, {1, 1}, {1, 1}, {1, 1}, 1, true);
-    BatchNorm2d bn(2);
-    ReLU relu(false);
-    AvgPool2d avgpool({2, 2}, {2, 2}, {0, 0}, false, true, 0);
-    Flatten flatten(1, -1);
-    Linear fc(8, 4, true);
-    Softmax softmax(1);
-
-    Value_t graph_input({1, 1, 4, 4});
-
-    Layer& l1 = conv(graph_input);
-    Layer& l2 = bn(l1.output());
-    Layer& l3 = relu(l2.output());
-    Layer& l4 = avgpool(l3.output());
-    Layer& l5 = flatten(l4.output());
-    Layer& l6 = fc(l5.output());
-    Layer& l7 = softmax(l6.output());
-
-    l2.setExecDomain(ExecutionDomain::ED_CPU_TEE);
-    l3.setExecDomain(ExecutionDomain::ED_CPU_TEE);
-    l4.setExecDomain(ExecutionDomain::ED_CPU_TEE);
-    l5.setExecDomain(ExecutionDomain::ED_CPU_TEE);
-    l6.setExecDomain(ExecutionDomain::ED_CPU_TEE);
-    l7.setExecDomain(ExecutionDomain::ED_CPU_TEE);
-
-    Graph graph(
-        { GraphInputSlot("input", graph_input) },
-        { GraphOutputSlot("output", l7.output()) }
-    );
-    Network network(graph);
-
-    Value_t runtime_input({1, 1, 4, 4});
-    runtime_input.alloc();
-    fill_random(runtime_input.data.ptr,
-                runtime_input.data.dtype,
-                runtime_input.data.shape.size,
-                TIMESEED);
-
-    Value_t runtime_output;
-
-    std::cout << "[demo] prepare network" << std::endl;
-    network.prepare();
-    validate_plan(network);
-    print_partition_summary(network);
-
-    std::cout << "[demo] run network" << std::endl;
-    network.run({ &runtime_input }, { &runtime_output });
-
-    EXIT_ERROR_CHECK_EQ(nullptr, runtime_output.data.ptr, "runtime output is nullptr");
-    EXIT_ERROR_CHECK_NE(2u, runtime_output.data.shape.ndim, "runtime output ndim mismatch");
-    EXIT_ERROR_CHECK_NE(1u, runtime_output.data.shape.dims[0], "runtime output batch mismatch");
-    EXIT_ERROR_CHECK_NE(4u, runtime_output.data.shape.dims[1], "runtime output feature mismatch");
-
-    std::cout << "[demo] run ok" << std::endl;
-    std::cout << "[demo] TEE bridge communication path executed successfully" << std::endl;
-    return 0;
+    std::cout << "usage: confinfer_demo <number>\n";
+    for (const Test& test : tests)
+        std::cout << "  " << test.number << " : " << test.description << '\n';
+    return argc == 1 || (argc == 2 && std::strcmp(argv[1], "--help") == 0)
+        ? 0 : 2;
 }

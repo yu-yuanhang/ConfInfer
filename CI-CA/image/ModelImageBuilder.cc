@@ -1,4 +1,5 @@
 #include <image/ModelImage.h>
+#include <image/ModelImageKernelRequirements.h>
 
 #include <core/ops/activation.h>
 #include <core/ops/arithmetic.h>
@@ -9,6 +10,7 @@
 #include <core/ops/reshape.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
@@ -80,12 +82,43 @@ struct PartitionImageData {
     std::vector<ModelImageValueRef> input_refs;
     std::vector<ModelImageValueRef> output_refs;
     std::vector<ModelImageParamRef> param_refs;
+    std::vector<ModelImageExecutionUnit> execution_units;
+    std::vector<ModelImageValueRef> execution_unit_input_refs;
+    std::vector<ModelImageValueRef> execution_unit_output_refs;
+    std::vector<ModelImageMemoryRegion> memory_regions;
+    std::vector<ModelImageTransform> transforms;
+    std::vector<ModelImageCompute> computes;
+    std::vector<ModelImageKernelConfig> kernel_configs;
     std::vector<uint8_t> attr_blob;
 };
 
+size_t align_up_size(size_t value, size_t alignment)
+{
+    EXIT_ERROR_CHECK_EQ(true, alignment == 0 ||
+                        value > SIZE_MAX - (alignment - 1U),
+                        "ModelImage alignment exceeds size limit");
+    return (value + alignment - 1U) / alignment * alignment;
+}
+
+uint32_t checked_u32_size(size_t value, const char *name)
+{
+    EXIT_ERROR_CHECK_EQ(true, value > UINT32_MAX,
+                        "%s exceeds the ModelImage 32-bit protocol limit", name);
+    return static_cast<uint32_t>(value);
+}
+
+uint32_t checked_table_size(size_t count, size_t element_size,
+                            const char *name)
+{
+    EXIT_ERROR_CHECK_EQ(true, element_size == 0U ||
+                                  count > UINT32_MAX / element_size,
+                        "%s byte size exceeds the ModelImage protocol limit", name);
+    return static_cast<uint32_t>(count * element_size);
+}
+
 uint32_t count_tee_partitions(const std::vector<Kernel::core::ExecPartition>& parts)
 {
-    uint32_t count = 0;
+    size_t count = 0;
 
     for (const auto& part : parts) {
         if (part.domain() == Kernel::core::ExecutionDomain::ED_CPU_TEE) {
@@ -93,7 +126,7 @@ uint32_t count_tee_partitions(const std::vector<Kernel::core::ExecPartition>& pa
         }
     }
 
-    return count;
+    return checked_u32_size(count, "TEE partition count");
 }
 
 void append_param_desc(std::unordered_set<confinfer_param_id_t>& seen,
@@ -101,16 +134,21 @@ void append_param_desc(std::unordered_set<confinfer_param_id_t>& seen,
                        confinfer_partition_id_t partition_id,
                        const Kernel::core::Layer *layer,
                        Kernel::core::ParamRole role,
-                       const Kernel::core::Data_t *param)
+                       const Kernel::core::Data_t *param,
+                       uint32_t storage_size)
 {
     ModelImageParamDesc desc{};
     const UINT param_id = layer ? layer->paramId(role) : INVALID_VALUE_U;
-    const uint32_t byte_size = param->shape.size * param->getTypeSize();
+    uint32_t byte_size = 0;
 
     EXIT_ERROR_CHECK_EQ(nullptr, layer, "Layer is nullptr");
     EXIT_ERROR_CHECK_EQ(nullptr, param, "Param is nullptr");
     EXIT_ERROR_CHECK_EQ(nullptr, param->ptr, "Param data.ptr is nullptr");
     EXIT_ERROR_CHECK_EQ(INVALID_VALUE_U, param_id, "Layer param_id is invalid");
+    EXIT_ERROR_CHECK_EQ(0U, param_id, "Layer param_id zero is reserved");
+
+    byte_size = checked_table_size(param->shape.size, param->getTypeSize(),
+                                   "parameter payload");
 
     desc.param_id = static_cast<confinfer_param_id_t>(param_id);
     if (seen.find(desc.param_id) != seen.end()) {
@@ -125,8 +163,12 @@ void append_param_desc(std::unordered_set<confinfer_param_id_t>& seen,
     desc.flags = param->flags;
     desc.elem_count = param->shape.size;
     desc.byte_size = byte_size;
-    desc.data_offset = static_cast<uint32_t>(collected.blob.size());
+    /* storage_size 必须覆盖 transform 后的 packed 参数容量. */
+    EXIT_ERROR_CHECK_EQ(true, storage_size < byte_size,
+                        "Packed parameter storage is smaller than source");
+    desc.storage_size = storage_size;
     desc.ndim = param->shape.ndim;
+    desc.layout = CONFINFER_MODEL_IMAGE_LAYOUT_NATIVE;
     EXIT_ERROR_CHECK_EQ(true, desc.ndim > CONFINFER_VALUE_MAX_DIMS,
                         "Param ndim exceeds protocol max dims");
     for (uint32_t i = 0; i < desc.ndim; ++i) {
@@ -134,15 +176,73 @@ void append_param_desc(std::unordered_set<confinfer_param_id_t>& seen,
     }
 
     const uint8_t *src = static_cast<const uint8_t *>(param->ptr);
-    collected.blob.insert(collected.blob.end(), src, src + byte_size);
+    const size_t storage_begin = align_up_size(
+        collected.blob.size(), CONFINFER_MODEL_IMAGE_ALIGNMENT);
+
+    EXIT_ERROR_CHECK_EQ(true, storage_begin > UINT32_MAX,
+                        "ModelImage parameter offset exceeds protocol limit");
+    EXIT_ERROR_CHECK_EQ(true,
+                        desc.storage_size > UINT32_MAX - storage_begin,
+                        "ModelImage parameter storage exceeds protocol limit");
+    desc.data_offset = static_cast<uint32_t>(storage_begin);
+
+    /* 先按预留容量扩展布局 再只写入有效参数字节 预留区保持为零. */
+    collected.blob.resize(storage_begin + desc.storage_size, 0);
+    std::copy(src, src + byte_size, collected.blob.begin() + storage_begin);
     collected.descs.push_back(desc);
     seen.insert(desc.param_id);
 }
 
-CollectedParams collect_tee_params(const std::vector<Kernel::core::ExecPartition>& parts)
+bool profile_enables_single_core(ModelImagePlanProfile profile)
+{
+    return profile == ModelImagePlanProfile::SINGLE_CORE ||
+           profile == ModelImagePlanProfile::SINGLE_CORE_FUSED ||
+           profile == ModelImagePlanProfile::DYNAMIC_DATA ||
+           profile == ModelImagePlanProfile::PARALLEL;
+}
+
+bool profile_enables_dynamic_data(ModelImagePlanProfile profile)
+{
+    return profile == ModelImagePlanProfile::DYNAMIC_DATA ||
+           profile == ModelImagePlanProfile::PARALLEL;
+}
+
+std::unordered_map<UINT, uint32_t> count_tee_param_uses(
+    const std::vector<Kernel::core::ExecPartition>& parts)
+{
+    const Kernel::core::ParamRole roles[] = {
+        Kernel::core::ParamRole::WEIGHT,
+        Kernel::core::ParamRole::BIAS,
+        Kernel::core::ParamRole::RUNNING_MEAN,
+        Kernel::core::ParamRole::RUNNING_VAR,
+    };
+    std::unordered_map<UINT, uint32_t> counts;
+
+    for (const auto& part : parts) {
+        if (part.domain() != Kernel::core::ExecutionDomain::ED_CPU_TEE) {
+            continue;
+        }
+        for (Kernel::core::Layer *layer : part.topo()) {
+            EXIT_ERROR_CHECK_EQ(nullptr, layer, "TEE partition layer is nullptr");
+            for (const Kernel::core::ParamRole role : roles) {
+                const UINT param_id = layer->paramId(role);
+
+                if (param_id != INVALID_VALUE_U) {
+                    ++counts[param_id];
+                }
+            }
+        }
+    }
+    return counts;
+}
+
+CollectedParams collect_tee_params(const std::vector<Kernel::core::ExecPartition>& parts,
+                                    ModelImagePlanProfile profile)
 {
     CollectedParams collected;
     std::unordered_set<confinfer_param_id_t> seen;
+    const std::unordered_map<UINT, uint32_t> param_use_counts =
+        count_tee_param_uses(parts);
     const Kernel::core::ParamRole roles[] = {
         Kernel::core::ParamRole::WEIGHT,
         Kernel::core::ParamRole::BIAS,
@@ -159,12 +259,39 @@ CollectedParams collect_tee_params(const std::vector<Kernel::core::ExecPartition
             EXIT_ERROR_CHECK_EQ(nullptr, layer, "TEE partition layer is nullptr");
             for (Kernel::core::ParamRole role : roles) {
                 const Kernel::core::Data_t *param = layer->param(role);
+                const UINT param_id = layer->paramId(role);
                 if (nullptr == param) {
                     continue;
                 }
+                EXIT_ERROR_CHECK_EQ(INVALID_VALUE_U, param_id,
+                                    "Layer parameter id is invalid");
+                const uint32_t source_size =
+                    param->shape.size * param->getTypeSize();
+                uint32_t storage_size = source_size;
+
+                if (role == Kernel::core::ParamRole::WEIGHT &&
+                    param_use_counts.at(param_id) == 1U) {
+                    ModelImagePackedLinearRequirements linear_requirements;
+                    ModelImagePackedConv2dRequirements conv2d_requirements;
+                    ModelImagePackedBatchNormRequirements batchnorm_requirements;
+
+                    if (profile_enables_single_core(profile) &&
+                        getPackedLinearRequirements(layer, &linear_requirements) &&
+                        source_size == linear_requirements.source_weight_bytes) {
+                        storage_size = linear_requirements.packed_weight_bytes;
+                    } else if (profile_enables_single_core(profile) &&
+                               getPackedBatchNormRequirements(layer, &batchnorm_requirements) &&
+                               source_size == batchnorm_requirements.source_weight_bytes) {
+                        storage_size = batchnorm_requirements.packed_weight_bytes;
+                    } else if (profile_enables_dynamic_data(profile) &&
+                               getPackedConv2dRequirements(layer, &conv2d_requirements) &&
+                               source_size == conv2d_requirements.source_weight_bytes) {
+                        storage_size = conv2d_requirements.packed_weight_bytes;
+                    }
+                }
                 append_param_desc(seen, collected,
                                   static_cast<confinfer_partition_id_t>(part.id()),
-                                  layer, role, param);
+                                  layer, role, param, storage_size);
             }
         }
     }
@@ -175,7 +302,12 @@ CollectedParams collect_tee_params(const std::vector<Kernel::core::ExecPartition
 template<typename T>
 void append_attr_blob(ModelImageLayerDesc& desc, const T& attr, std::vector<uint8_t>& blob)
 {
-    desc.attr_off = static_cast<uint32_t>(blob.size());
+    const size_t attr_offset = align_up_size(blob.size(), alignof(T));
+
+    EXIT_ERROR_CHECK_EQ(true, attr_offset > UINT32_MAX,
+                        "ModelImage attribute offset exceeds protocol limit");
+    blob.resize(attr_offset, 0);
+    desc.attr_off = static_cast<uint32_t>(attr_offset);
     desc.attr_size = static_cast<uint32_t>(sizeof(T));
     const uint8_t *src = reinterpret_cast<const uint8_t *>(&attr);
     blob.insert(blob.end(), src, src + sizeof(T));
@@ -410,7 +542,33 @@ std::vector<Kernel::core::Value_t *> collect_partition_values(const Kernel::core
     return values;
 }
 
-PartitionImageData build_partition_image(const Kernel::core::ExecPartition& part)
+bool plan_elides_value(const ModelImagePartitionPlan& plan,
+                       confinfer_value_id_t value_id)
+{
+    return std::find(plan.elided_value_ids.begin(), plan.elided_value_ids.end(), value_id) !=
+        plan.elided_value_ids.end();
+}
+
+confinfer_value_id_t plan_alias_source(const ModelImagePartitionPlan& plan,
+                                       confinfer_value_id_t value_id)
+{
+    for (const ModelImageValueAliasPlan& alias : plan.value_aliases) {
+        if (alias.value_id == value_id) return alias.source_value_id;
+    }
+    return 0;
+}
+
+bool plan_uses_nhwc_value(const ModelImagePartitionPlan& plan,
+                          confinfer_value_id_t value_id)
+{
+    return std::find(plan.nhwc_value_ids.begin(), plan.nhwc_value_ids.end(), value_id) !=
+        plan.nhwc_value_ids.end();
+}
+
+PartitionImageData build_partition_image(
+    const Kernel::core::ExecPartition& part,
+    const ModelImagePartitionPlan& plan,
+    const std::vector<ModelImageParamDesc>& model_params)
 {
     PartitionImageData out{};
     std::unordered_map<confinfer_value_id_t, size_t> value_index;
@@ -421,20 +579,31 @@ PartitionImageData build_partition_image(const Kernel::core::ExecPartition& part
         Kernel::core::ParamRole::RUNNING_VAR,
     };
     const std::vector<Kernel::core::Value_t *> values = collect_partition_values(part);
+    const auto workspace_region = std::find_if(
+        plan.memory_regions.begin(), plan.memory_regions.end(),
+        [](const ModelImageMemoryRegionPlan& region) {
+            return region.kind == CONFINFER_MODEL_IMAGE_REGION_WORKSPACE &&
+                   (region.flags & CONFINFER_MODEL_IMAGE_REGION_FLAG_ENABLED);
+        });
 
     out.header.magic = CONFINFER_PARTITION_IMAGE_MAGIC;
     out.header.version_major = CONFINFER_MODEL_IMAGE_VERSION_MAJOR;
     out.header.version_minor = CONFINFER_MODEL_IMAGE_VERSION_MINOR;
     out.header.partition_id = static_cast<confinfer_partition_id_t>(part.id());
     out.header.flags = 0;
-    out.header.layer_count = static_cast<uint32_t>(part.topo().size());
-    out.header.value_count = static_cast<uint32_t>(values.size());
-    out.header.input_count = static_cast<uint32_t>(part.inputs().size());
-    out.header.output_count = static_cast<uint32_t>(part.outputs().size());
-    out.header.internal_count = static_cast<uint32_t>(part.internals().size());
+    out.header.layer_count = checked_u32_size(part.topo().size(), "layer count");
+    out.header.value_count = checked_u32_size(values.size(), "value count");
+    out.header.input_count = checked_u32_size(part.inputs().size(), "input count");
+    out.header.output_count = checked_u32_size(part.outputs().size(), "output count");
+    out.header.internal_count = checked_u32_size(
+        part.internals().size(), "internal value count");
     out.header.input_ref_count = 0;
     out.header.output_ref_count = 0;
     out.header.param_ref_count = 0;
+
+    EXIT_ERROR_CHECK_EQ(true, plan.units.empty(),
+                        "ModelImage partition plan contains no units");
+    out.kernel_configs = plan.kernel_configs;
 
     out.values.reserve(values.size());
     uint32_t runtime_data_offset = 0;
@@ -444,24 +613,92 @@ PartitionImageData build_partition_image(const Kernel::core::ExecPartition& part
 
         EXIT_ERROR_CHECK_EQ(nullptr, value, "Partition value is nullptr");
         desc.value_id = static_cast<confinfer_value_id_t>(value->id);
+        EXIT_ERROR_CHECK_EQ(0U, desc.value_id, "Value id zero is reserved");
         desc.role = value_role_to_proto(classify_value(part, value));
         desc.kind = static_cast<uint16_t>(value->kind);
         desc.flags = value->data.flags;
+        desc.storage = CONFINFER_MODEL_IMAGE_VALUE_STORAGE_RUNTIME_DATA;
         desc.producer_layer_id = value->producer ? static_cast<confinfer_layer_id_t>(value->producer->id())
                                                  : CONFINFER_INVALID_LAYER_ID;
         desc.output_index = value->output_index;
         desc.dtype = data_type_to_proto(value->data.dtype);
         desc.location = data_location_to_proto(value->data.location);
         desc.elem_count = value->data.shape.size;
-        desc.byte_size = value->data.shape.size * value->data.getTypeSize();
-        desc.data_offset = runtime_data_offset;
+        desc.byte_size = checked_table_size(value->data.shape.size,
+                                            value->data.getTypeSize(),
+                                            "value payload");
+        if (plan_elides_value(plan, desc.value_id)) {
+            EXIT_ERROR_CHECK_NE(static_cast<uint16_t>(ModelImageValueRole::INTERNAL), desc.role,
+                                "Only internal values may be elided from runtime data");
+            desc.storage = CONFINFER_MODEL_IMAGE_VALUE_STORAGE_ELIDED;
+            desc.data_offset = CONFINFER_MODEL_IMAGE_INVALID_DATA_OFFSET;
+        } else if (plan_alias_source(plan, desc.value_id) != 0U) {
+            desc.data_offset = CONFINFER_MODEL_IMAGE_INVALID_DATA_OFFSET;
+        } else {
+            runtime_data_offset = checked_u32_size(
+                align_up_size(runtime_data_offset,
+                              CONFINFER_MODEL_IMAGE_ALIGNMENT),
+                "value runtime offset");
+            EXIT_ERROR_CHECK_EQ(true,
+                                desc.byte_size > UINT32_MAX - runtime_data_offset,
+                                "Value runtime layout exceeds protocol limit");
+            desc.data_offset = runtime_data_offset;
+            runtime_data_offset += desc.byte_size;
+        }
         desc.ndim = value->data.shape.ndim;
+        desc.layout = plan_uses_nhwc_value(plan, desc.value_id) ?
+            CONFINFER_MODEL_IMAGE_LAYOUT_NHWC : CONFINFER_MODEL_IMAGE_LAYOUT_NATIVE;
         append_dims(desc.dims, desc.ndim, value->data.shape);
         out.values.push_back(desc);
-        value_index[desc.value_id] = i;
-        runtime_data_offset += desc.byte_size;
+        EXIT_ERROR_CHECK_EQ(false, value_index.emplace(desc.value_id, i).second,
+                            "Partition contains duplicate value ids");
     }
-    out.header.runtime_data_size = runtime_data_offset;
+    for (const ModelImageValueAliasPlan& alias : plan.value_aliases) {
+        const auto output_it = value_index.find(alias.value_id);
+        const auto source_it = value_index.find(alias.source_value_id);
+        EXIT_ERROR_CHECK_EQ(value_index.end(), output_it,
+                            "Alias output value is missing");
+        EXIT_ERROR_CHECK_EQ(value_index.end(), source_it,
+                            "Alias source value is missing");
+        ModelImageValueDesc& output = out.values[output_it->second];
+        const ModelImageValueDesc& source = out.values[source_it->second];
+        EXIT_ERROR_CHECK_NE(CONFINFER_MODEL_IMAGE_VALUE_STORAGE_RUNTIME_DATA,
+                            source.storage, "Alias source has no runtime storage");
+        EXIT_ERROR_CHECK_NE(output.byte_size, source.byte_size,
+                            "Alias value byte size mismatch");
+        EXIT_ERROR_CHECK_NE(output.dtype, source.dtype,
+                            "Alias value dtype mismatch");
+        output.data_offset = source.data_offset;
+    }
+    const auto value_region = std::find_if(
+        plan.memory_regions.begin(), plan.memory_regions.end(),
+        [](const ModelImageMemoryRegionPlan& region) {
+            return region.kind == CONFINFER_MODEL_IMAGE_REGION_VALUE;
+        });
+
+    EXIT_ERROR_CHECK_EQ(plan.memory_regions.end(), value_region,
+                        "ModelImage plan does not contain value region");
+    EXIT_ERROR_CHECK_NE(runtime_data_offset, value_region->size,
+                        "ModelImage value region does not match value layout");
+    EXIT_ERROR_CHECK_EQ(true, runtime_data_offset > plan.partition_data_size,
+                        "ModelImage partition data is smaller than value layout");
+    out.header.runtime_data_size = plan.partition_data_size;
+    out.memory_regions.reserve(plan.memory_regions.size());
+    for (const ModelImageMemoryRegionPlan& region_plan : plan.memory_regions) {
+        out.memory_regions.push_back({
+            region_plan.region_id,
+            region_plan.kind,
+            region_plan.storage,
+            region_plan.flags,
+            region_plan.storage_offset,
+            region_plan.size,
+            region_plan.alignment,
+            region_plan.lifetime,
+            region_plan.layout,
+            region_plan.layout_kernel_config_id,
+        });
+    }
+    out.transforms = plan.transforms;
 
     out.layers.reserve(part.topo().size());
     out.layer_ios.reserve(part.topo().size());
@@ -481,9 +718,9 @@ PartitionImageData build_partition_image(const Kernel::core::ExecPartition& part
         out.layers.push_back(layer_desc);
 
         layer_io.layer_id = layer_desc.layer_id;
-        layer_io.input_ref_begin = static_cast<uint32_t>(out.input_refs.size());
+        layer_io.input_ref_begin = checked_u32_size(
+            out.input_refs.size(), "input ref begin");
         layer_io.input_ref_count = layer->inputNum();
-        out.header.input_ref_count += layer_io.input_ref_count;
         for (UINT i = 0; i < layer->inputNum(); ++i) {
             ModelImageValueRef ref{};
             ref.value_id = static_cast<confinfer_value_id_t>(layer->input(i).id);
@@ -491,9 +728,9 @@ PartitionImageData build_partition_image(const Kernel::core::ExecPartition& part
             out.input_refs.push_back(ref);
         }
 
-        layer_io.output_ref_begin = static_cast<uint32_t>(out.output_refs.size());
+        layer_io.output_ref_begin = checked_u32_size(
+            out.output_refs.size(), "output ref begin");
         layer_io.output_ref_count = layer->outputNum();
-        out.header.output_ref_count += layer_io.output_ref_count;
         for (UINT i = 0; i < layer->outputNum(); ++i) {
             ModelImageValueRef ref{};
             ref.value_id = static_cast<confinfer_value_id_t>(layer->output(i).id);
@@ -501,7 +738,8 @@ PartitionImageData build_partition_image(const Kernel::core::ExecPartition& part
             out.output_refs.push_back(ref);
         }
 
-        layer_io.param_ref_begin = static_cast<uint32_t>(out.param_refs.size());
+        layer_io.param_ref_begin = checked_u32_size(
+            out.param_refs.size(), "parameter ref begin");
         layer_io.param_ref_count = 0;
         for (Kernel::core::ParamRole role : param_roles) {
             const Kernel::core::Data_t *param = layer->param(role);
@@ -515,41 +753,507 @@ PartitionImageData build_partition_image(const Kernel::core::ExecPartition& part
             ref.role = param_role_to_proto(role);
             out.param_refs.push_back(ref);
             layer_io.param_ref_count += 1;
-            out.header.param_ref_count += 1;
         }
 
         out.layer_ios.push_back(layer_io);
+
+    }
+    out.header.input_ref_count = checked_u32_size(
+        out.input_refs.size(), "input ref count");
+    out.header.output_ref_count = checked_u32_size(
+        out.output_refs.size(), "output ref count");
+    out.header.param_ref_count = checked_u32_size(
+        out.param_refs.size(), "parameter ref count");
+
+    /* execute transform 的源切片由实际 value 表确定.
+     * planner 只选择语义 不依赖最终 Image 内的 value 偏移. */
+    for (ModelImageTransform& transform : out.transforms) {
+        if (transform.phase != CONFINFER_MODEL_IMAGE_TRANSFORM_EXECUTE ||
+            transform.source_region_id != CONFINFER_MODEL_IMAGE_REGION_VALUE)
+            continue;
+        EXIT_ERROR_CHECK_EQ(true,
+                            transform.consumer_execution_unit_id >= plan.units.size(),
+                            "Execute transform unit id is invalid");
+        const ModelImageUnitPlan& unit_plan =
+            plan.units[transform.consumer_execution_unit_id];
+        EXIT_ERROR_CHECK_EQ(true,
+                            unit_plan.layer_begin >= part.topo().size(),
+                            "Execute transform layer id is invalid");
+        const uint32_t input_index =
+            transform.kind == CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_MATMUL_RHS ? 1U : 0U;
+        EXIT_ERROR_CHECK_EQ(true,
+                            input_index >= part.topo()[unit_plan.layer_begin]->inputNum(),
+                            "Execute transform input index is invalid");
+        const Kernel::core::Value_t& input =
+            part.topo()[unit_plan.layer_begin]->input(input_index);
+        const auto value_it = value_index.find(
+            static_cast<confinfer_value_id_t>(input.id));
+        EXIT_ERROR_CHECK_EQ(value_index.end(), value_it,
+                            "Execute transform input value is missing");
+        const ModelImageValueDesc& input_desc = out.values[value_it->second];
+        EXIT_ERROR_CHECK_NE(CONFINFER_MODEL_IMAGE_VALUE_STORAGE_RUNTIME_DATA,
+                            input_desc.storage,
+                            "Execute transform source has no runtime data storage");
+        transform.source_offset = input_desc.data_offset;
+        transform.source_size = input_desc.byte_size;
+    }
+
+    /* Unit 的外部 value 由其覆盖的 layer 范围重新计算。compute range 在
+     * 全部 unit descriptor 固定后统一生成。 */
+    out.execution_units.reserve(plan.units.size());
+    std::unordered_map<const Kernel::core::Layer *, uint32_t> layer_unit;
+    for (const ModelImageUnitPlan& unit_plan : plan.units) {
+        const uint32_t begin = unit_plan.layer_begin;
+        const uint32_t end = begin + unit_plan.layer_count;
+        const uint32_t unit_input_ref_begin =
+            static_cast<uint32_t>(out.execution_unit_input_refs.size());
+        const uint32_t unit_output_ref_begin =
+            static_cast<uint32_t>(out.execution_unit_output_refs.size());
+
+        EXIT_ERROR_CHECK_EQ(true, unit_plan.layer_count == 0 || end > part.topo().size(),
+                            "ModelImage unit layer range is invalid");
+        EXIT_ERROR_CHECK_NE(static_cast<uint32_t>(out.execution_units.size()), unit_plan.unit_id,
+                            "ModelImage unit ids must be consecutive");
+        for (uint32_t layer_index = begin; layer_index < end; ++layer_index) {
+            layer_unit[part.topo()[layer_index]] = unit_plan.unit_id;
+        }
+
+        auto contains_layer = [&](const Kernel::core::Layer *candidate) {
+            for (uint32_t i = begin; i < end; ++i) {
+                if (part.topo()[i] == candidate) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto append_unit_ref = [](std::vector<ModelImageValueRef>& refs,
+                                  uint32_t slice_begin,
+                                  confinfer_value_id_t value_id) {
+            for (uint32_t i = slice_begin; i < refs.size(); ++i) {
+                if (refs[i].value_id == value_id) {
+                    return;
+                }
+            }
+            refs.push_back({ value_id, 0 });
+        };
+
+        for (uint32_t layer_index = begin; layer_index < end; ++layer_index) {
+            Kernel::core::Layer *layer = part.topo()[layer_index];
+            for (UINT i = 0; i < layer->inputNum(); ++i) {
+                const Kernel::core::Value_t *value = &layer->input(i);
+                if (!value->producer || !contains_layer(value->producer)) {
+                    append_unit_ref(out.execution_unit_input_refs,
+                                    unit_input_ref_begin,
+                                    static_cast<confinfer_value_id_t>(value->id));
+                }
+            }
+            for (UINT i = 0; i < layer->outputNum(); ++i) {
+                const Kernel::core::Value_t *value = &layer->output(i);
+                bool external = std::find(part.outputs().begin(), part.outputs().end(), value) !=
+                                part.outputs().end();
+
+                for (const Kernel::core::Layer *consumer : value->consumers) {
+                    if (!contains_layer(consumer)) {
+                        external = true;
+                        break;
+                    }
+                }
+                if (external) {
+                    append_unit_ref(out.execution_unit_output_refs,
+                                    unit_output_ref_begin,
+                                    static_cast<confinfer_value_id_t>(value->id));
+                }
+            }
+        }
+
+        out.execution_units.push_back({
+            unit_plan.unit_id, 0,
+            unit_plan.layer_begin, unit_plan.layer_count,
+            unit_input_ref_begin,
+            static_cast<uint32_t>(out.execution_unit_input_refs.size()) - unit_input_ref_begin,
+            unit_output_ref_begin,
+            static_cast<uint32_t>(out.execution_unit_output_refs.size()) - unit_output_ref_begin,
+            unit_plan.kernel_config_id, unit_plan.fallback_kernel_id,
+        });
+    }
+
+    auto append_compute = [&](uint32_t type, uint32_t unit_id,
+                              uint32_t transform_id,
+                              std::array<uint32_t, 4> range,
+                              std::array<uint32_t, 2> tile) {
+        EXIT_ERROR_CHECK_EQ(true,
+                            out.computes.size() >=
+                                CONFINFER_MODEL_IMAGE_MAX_COMPUTES,
+                            "ModelImage compute count exceeds protocol limit");
+        out.computes.push_back({
+            static_cast<uint32_t>(out.computes.size()), type, unit_id,
+            transform_id, 0, { range[0], range[1], range[2], range[3] },
+            { tile[0], tile[1] }, 0,
+        });
+    };
+
+    for (const ModelImageExecutionUnit& unit : out.execution_units) {
+        const ModelImageKernelConfig& config =
+            out.kernel_configs.at(unit.kernel_config_id);
+
+        if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_REFERENCE) {
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_REFERENCE,
+                           unit.unit_id,
+                           CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                           { 1, 0, 0, 0 }, { 1, 0 });
+            continue;
+        }
+        EXIT_ERROR_CHECK_NE(1U, unit.output_ref_count,
+                            "Packed compute must have one output");
+        const confinfer_value_id_t output_id =
+            out.execution_unit_output_refs[unit.output_ref_begin].value_id;
+        const ModelImageValueDesc& output =
+            out.values.at(value_index.at(output_id));
+
+        if (config.kernel_id ==
+                CONFINFER_MODEL_IMAGE_KERNEL_LINEAR_FP32_PACKED_NEON_4X8 ||
+            config.kernel_id ==
+                CONFINFER_MODEL_IMAGE_KERNEL_LINEAR_RELU_FP32_PACKED_NEON_4X8) {
+            const auto *linear = dynamic_cast<const Kernel::core::Linear_L *>(
+                part.topo()[unit.layer_begin]);
+            const uint32_t n = linear ? linear->outFeatures() : 0U;
+            const uint32_t m = n ? output.elem_count / n : 0U;
+
+            EXIT_ERROR_CHECK_EQ(nullptr, linear,
+                                "Packed Linear unit has no Linear layer");
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_LINEAR_2D,
+                           unit.unit_id,
+                           CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                           { n, m, 0, 0 },
+                           { config.nc ? config.nc : config.nr, config.mr });
+            continue;
+        }
+
+        if (config.kernel_id ==
+                CONFINFER_MODEL_IMAGE_KERNEL_MATMUL_FP32_PACKED_NEON_4X8) {
+            const confinfer_value_id_t lhs_id =
+                out.execution_unit_input_refs[unit.input_ref_begin].value_id;
+            const confinfer_value_id_t rhs_id =
+                out.execution_unit_input_refs[unit.input_ref_begin + 1U].value_id;
+            const ModelImageValueDesc& lhs = out.values.at(value_index.at(lhs_id));
+            const ModelImageValueDesc& rhs = out.values.at(value_index.at(rhs_id));
+            const uint32_t rank = lhs.ndim;
+            const uint32_t m = lhs.dims[rank - 2U];
+            const uint32_t k = lhs.dims[rank - 1U];
+            const uint32_t n = rhs.dims[rank - 1U];
+            const uint32_t batch = lhs.elem_count / m / k;
+            const auto transform = std::find_if(
+                out.transforms.begin(), out.transforms.end(),
+                [&](const ModelImageTransform& candidate) {
+                    return candidate.consumer_execution_unit_id == unit.unit_id &&
+                        candidate.kind == CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_MATMUL_RHS;
+                });
+            EXIT_ERROR_CHECK_EQ(out.transforms.end(), transform,
+                                "Packed MatMul has no RHS transform");
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_PACK_1D,
+                           unit.unit_id, transform->transform_id,
+                           { batch * ((n + 7U) / 8U), k, n, 0 }, { 1, 0 });
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_3D,
+                           unit.unit_id, CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                           { batch, n, m, 0 },
+                           { config.nc ? config.nc : config.nr, config.mr });
+            continue;
+        }
+
+        if (config.kernel_id ==
+                CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NHWC_NEON_2X8) {
+            EXIT_ERROR_CHECK_EQ(true, output.ndim != 4U || output.dims[1] == 0U,
+                                "NHWC BatchNorm output shape is invalid");
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
+                           unit.unit_id,
+                           CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                           { output.dims[0] * output.dims[2] * output.dims[3],
+                             output.dims[1], 0, 0 },
+                           { config.nc, 0 });
+            continue;
+        }
+
+        if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8 ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8 ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8) {
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
+                           unit.unit_id,
+                           CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                           { output.elem_count, 0, 0, 0 },
+                           { config.nc, 0 });
+            continue;
+        }
+
+        if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA) {
+            const auto *softmax = dynamic_cast<const Kernel::core::Softmax_L *>(
+                part.topo()[unit.layer_begin]);
+            const uint32_t channels = output.dims[output.ndim - 1U];
+            EXIT_ERROR_CHECK_EQ(nullptr, softmax,
+                                "Packed Softmax unit has no Softmax layer");
+            EXIT_ERROR_CHECK_EQ(0U, channels, "Softmax channel count is zero");
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
+                           unit.unit_id,
+                           CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                           { output.elem_count / channels, channels, 0, 0 },
+                           { 1, 0 });
+            continue;
+        }
+
+        if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_LAYERNORM_FP32_NEON_U16 ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_GROUPNORM_FP32_NEON_U16) {
+            uint32_t rows = 0U;
+            uint32_t features = 0U;
+            if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_LAYERNORM_FP32_NEON_U16) {
+                const auto *norm = dynamic_cast<const Kernel::core::LayerNorm_L *>(
+                    part.topo()[unit.layer_begin]);
+                features = 1U;
+                for (uint32_t dim : norm->normalizedShape()) features *= dim;
+                rows = output.elem_count / features;
+            } else {
+                const auto *norm = dynamic_cast<const Kernel::core::GroupNorm_L *>(
+                    part.topo()[unit.layer_begin]);
+                rows = output.dims[0] * norm->numGroups();
+                features = output.elem_count / rows;
+            }
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
+                           unit.unit_id,
+                           CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                           { rows, features, 0, 0 }, { 1, 0 });
+            continue;
+        }
+
+        if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC) {
+            const auto *concat = dynamic_cast<const Kernel::core::Concat_L *>(
+                part.topo()[unit.layer_begin]);
+            int32_t axis = concat->dim();
+            if (axis < 0) axis += static_cast<int32_t>(output.ndim);
+            uint32_t outer = 1U;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(axis); ++i)
+                outer *= output.dims[i];
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
+                           unit.unit_id, CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                           { outer, 0, 0, 0 }, { 1, 0 });
+            continue;
+        }
+
+        if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW) {
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
+                           unit.unit_id, CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                           { 1, 0, 0, 0 }, { 1, 0 });
+            continue;
+        }
+
+        if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MAXPOOL2D_FP32_RANGE ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_AVGPOOL2D_FP32_RANGE ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_FP32_9P4C ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_FP32_9P4C) {
+            const confinfer_value_id_t input_id =
+                out.execution_unit_input_refs[unit.input_ref_begin].value_id;
+            const ModelImageValueDesc& input = out.values.at(value_index.at(input_id));
+            const uint32_t batch_elements = input.elem_count / input.dims[0];
+            const uint32_t output_pixels = output.dims[2] * output.dims[3];
+            for (const ModelImageTransform& transform : out.transforms) {
+                if (transform.consumer_execution_unit_id != unit.unit_id) continue;
+                append_compute(
+                    transform.kind == CONFINFER_MODEL_IMAGE_TRANSFORM_NCHW_TO_NHWC ?
+                        CONFINFER_MODEL_IMAGE_COMPUTE_NCHW_TO_NHWC_1D :
+                        CONFINFER_MODEL_IMAGE_COMPUTE_INDIRECTION_1D,
+                    unit.unit_id, transform.transform_id,
+                    { transform.kind == CONFINFER_MODEL_IMAGE_TRANSFORM_NCHW_TO_NHWC ?
+                          input.elem_count : output_pixels, 0, 0, 0 },
+                    { transform.kind == CONFINFER_MODEL_IMAGE_TRANSFORM_NCHW_TO_NHWC ?
+                          batch_elements : 1U, 0 });
+            }
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
+                           unit.unit_id, CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                           { output.dims[0] * output_pixels, 0, 0, 0 },
+                           { output.dims[3], 0 });
+            continue;
+        }
+
+        EXIT_ERROR_CHECK_EQ(true,
+            config.kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_CONV2D_FP32_INDIRECTION_IGEMM &&
+            config.kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_CONV2D_RELU_FP32_INDIRECTION_IGEMM &&
+            config.kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_FP32_9P8C_NEONFMA &&
+            config.kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_RELU_FP32_9P8C_NEONFMA,
+            "Unknown packed compute kernel");
+        const auto *conv = dynamic_cast<const Kernel::core::ConvNd_L *>(
+            part.topo()[unit.layer_begin]);
+        EXIT_ERROR_CHECK_EQ(nullptr, conv, "Packed Conv unit has no Conv layer");
+        const confinfer_value_id_t input_id =
+            out.execution_unit_input_refs[unit.input_ref_begin].value_id;
+        const ModelImageValueDesc& input = out.values.at(value_index.at(input_id));
+        const uint32_t batch = output.dims[0];
+        const bool depthwise = config.kernel_id ==
+                CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_FP32_9P8C_NEONFMA ||
+            config.kernel_id ==
+                CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_RELU_FP32_9P8C_NEONFMA;
+        const uint32_t groups = depthwise ? 1U : conv->groups();
+        const uint32_t n = depthwise ? conv->outChannels() :
+            conv->outChannels() / groups;
+        const uint32_t m = output.dims[2] * output.dims[3];
+
+        for (const ModelImageTransform& transform : out.transforms) {
+            if (transform.consumer_execution_unit_id != unit.unit_id ||
+                transform.phase != CONFINFER_MODEL_IMAGE_TRANSFORM_EXECUTE) {
+                continue;
+            }
+            if (transform.kind == CONFINFER_MODEL_IMAGE_TRANSFORM_NCHW_TO_NHWC) {
+                const uint32_t batch_elements = input.dims[0] ?
+                    input.elem_count / input.dims[0] : 0U;
+                append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_NCHW_TO_NHWC_1D,
+                               unit.unit_id, transform.transform_id,
+                               { input.elem_count, 0, 0, 0 },
+                               { batch_elements, 0 });
+            } else if (transform.kind ==
+                       CONFINFER_MODEL_IMAGE_TRANSFORM_BUILD_INDIRECTION) {
+                append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_INDIRECTION_1D,
+                               unit.unit_id, transform.transform_id,
+                               { depthwise ? output.dims[2] : m, 0, 0, 0 },
+                               { depthwise ? 1U : config.mr, 0 });
+            }
+        }
+        append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_CONV_4D,
+                       unit.unit_id,
+                       CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                       { batch, groups, n, depthwise ? output.dims[2] : m },
+                       { config.nc ? config.nc : config.nr, config.mr });
+    }
+
+
+    /* REE only reserves capacity. TEE independently derives every offset and
+     * rejects this region if it cannot hold the requested invocation. */
+    {
+        constexpr size_t cache_line = 64U;
+        constexpr size_t fixed_control_lines = 4U;
+        auto control = std::find_if(
+            out.memory_regions.begin(), out.memory_regions.end(),
+            [](const ModelImageMemoryRegion& region) {
+                return region.kind ==
+                    CONFINFER_MODEL_IMAGE_REGION_PARALLEL_CONTROL;
+            });
+        size_t control_bytes = fixed_control_lines * cache_line;
+
+        EXIT_ERROR_CHECK_EQ(out.memory_regions.end(), control,
+                            "ModelImage plan lacks PARALLEL_CONTROL");
+        control_bytes += static_cast<size_t>(CONFINFER_PARALLEL_MAX_WORKERS) *
+            cache_line;
+        control_bytes = std::max<size_t>(
+            control_bytes, CONFINFER_MODEL_IMAGE_PAGE_SIZE);
+        control_bytes = align_up_size(
+            control_bytes, CONFINFER_MODEL_IMAGE_PAGE_SIZE);
+        control->size = checked_u32_size(
+            control_bytes, "parallel control capacity");
+        EXIT_ERROR_CHECK_EQ(
+            true, control->offset > UINT32_MAX - control->size,
+            "partition runtime size exceeds protocol limit");
+        out.header.runtime_data_size = control->offset + control->size;
     }
 
     return out;
 }
 
-std::vector<uint8_t> serialize_partition_image(PartitionImageData& part)
+std::vector<uint8_t> serialize_partition_static(PartitionImageData& part)
 {
     const uint32_t header_size = static_cast<uint32_t>(sizeof(ModelPartitionImageHeader));
-    const uint32_t layer_desc_size = static_cast<uint32_t>(part.layers.size() * sizeof(ModelImageLayerDesc));
-    const uint32_t value_desc_size = static_cast<uint32_t>(part.values.size() * sizeof(ModelImageValueDesc));
-    const uint32_t layer_io_size = static_cast<uint32_t>(part.layer_ios.size() * sizeof(ModelImageLayerIO));
-    const uint32_t input_ref_size = static_cast<uint32_t>(part.input_refs.size() * sizeof(ModelImageValueRef));
-    const uint32_t output_ref_size = static_cast<uint32_t>(part.output_refs.size() * sizeof(ModelImageValueRef));
-    const uint32_t param_ref_size = static_cast<uint32_t>(part.param_refs.size() * sizeof(ModelImageParamRef));
-    const uint32_t total_size = header_size + layer_desc_size + value_desc_size + layer_io_size +
-                                input_ref_size + output_ref_size + param_ref_size +
-                                static_cast<uint32_t>(part.attr_blob.size()) +
-                                part.header.runtime_data_size;
-    std::vector<uint8_t> bytes(total_size, 0);
+    const uint32_t layer_desc_size = checked_table_size(
+        part.layers.size(), sizeof(ModelImageLayerDesc), "layer table");
+    const uint32_t value_desc_size = checked_table_size(
+        part.values.size(), sizeof(ModelImageValueDesc), "value table");
+    const uint32_t layer_io_size = checked_table_size(
+        part.layer_ios.size(), sizeof(ModelImageLayerIO), "layer IO table");
+    const uint32_t input_ref_size = checked_table_size(
+        part.input_refs.size(), sizeof(ModelImageValueRef), "input ref table");
+    const uint32_t output_ref_size = checked_table_size(
+        part.output_refs.size(), sizeof(ModelImageValueRef), "output ref table");
+    const uint32_t param_ref_size = checked_table_size(
+        part.param_refs.size(), sizeof(ModelImageParamRef), "parameter ref table");
+    const uint32_t execution_unit_size = checked_table_size(
+        part.execution_units.size(), sizeof(ModelImageExecutionUnit),
+        "execution unit table");
+    const uint32_t execution_unit_input_ref_size = checked_table_size(
+        part.execution_unit_input_refs.size(), sizeof(ModelImageValueRef),
+        "execution unit input-ref table");
+    const uint32_t execution_unit_output_ref_size = checked_table_size(
+        part.execution_unit_output_refs.size(), sizeof(ModelImageValueRef),
+        "execution unit output-ref table");
+    const uint32_t memory_region_size = checked_table_size(
+        part.memory_regions.size(), sizeof(ModelImageMemoryRegion),
+        "memory region table");
+    const uint32_t transform_size = checked_table_size(
+        part.transforms.size(), sizeof(ModelImageTransform), "transform table");
+    const uint32_t compute_size = checked_table_size(
+        part.computes.size(), sizeof(ModelImageCompute), "compute table");
+    const uint32_t kernel_config_size = checked_table_size(
+        part.kernel_configs.size(), sizeof(ModelImageKernelConfig),
+        "kernel config table");
+    const uint32_t attr_blob_size = checked_u32_size(
+        part.attr_blob.size(), "partition attribute blob");
+    uint32_t cursor = header_size;
+    const auto reserve_aligned_block = [&cursor](uint32_t size) {
+        cursor = checked_u32_size(
+            align_up_size(cursor, CONFINFER_MODEL_IMAGE_ALIGNMENT),
+            "partition table offset");
+        EXIT_ERROR_CHECK_EQ(true, size > UINT32_MAX - cursor,
+                            "ModelImage partition exceeds protocol limit");
+        const uint32_t offset = cursor;
+
+        cursor += size;
+        return offset;
+    };
+
+    part.header.layer_desc_off = reserve_aligned_block(layer_desc_size);
+    part.header.value_desc_off = reserve_aligned_block(value_desc_size);
+    part.header.layer_io_off = reserve_aligned_block(layer_io_size);
+    part.header.input_ref_off = reserve_aligned_block(input_ref_size);
+    part.header.output_ref_off = reserve_aligned_block(output_ref_size);
+    part.header.param_ref_off = reserve_aligned_block(param_ref_size);
+    part.header.execution_unit_count = checked_u32_size(
+        part.execution_units.size(), "execution unit count");
+    part.header.execution_unit_off = reserve_aligned_block(execution_unit_size);
+    part.header.execution_unit_input_ref_count =
+        checked_u32_size(part.execution_unit_input_refs.size(),
+                         "execution unit input-ref count");
+    part.header.execution_unit_input_ref_off =
+        reserve_aligned_block(execution_unit_input_ref_size);
+    part.header.execution_unit_output_ref_count =
+        checked_u32_size(part.execution_unit_output_refs.size(),
+                         "execution unit output-ref count");
+    part.header.execution_unit_output_ref_off =
+        reserve_aligned_block(execution_unit_output_ref_size);
+    part.header.memory_region_count = checked_u32_size(
+        part.memory_regions.size(), "memory region count");
+    part.header.memory_region_off = reserve_aligned_block(memory_region_size);
+    part.header.transform_count = checked_u32_size(
+        part.transforms.size(), "transform count");
+    part.header.transform_off = reserve_aligned_block(transform_size);
+    part.header.compute_count = checked_u32_size(
+        part.computes.size(), "compute count");
+    part.header.compute_off = reserve_aligned_block(compute_size);
+    part.header.kernel_config_count = checked_u32_size(
+        part.kernel_configs.size(), "kernel config count");
+    part.header.kernel_config_off = reserve_aligned_block(kernel_config_size);
+    part.header.attr_blob_off = reserve_aligned_block(
+        attr_blob_size);
+    part.header.attr_blob_size = attr_blob_size;
+    part.header.static_size = checked_u32_size(
+        align_up_size(cursor, CONFINFER_MODEL_IMAGE_ALIGNMENT),
+        "partition static image");
+    std::vector<uint8_t> bytes(part.header.static_size, 0);
     uint8_t *base = bytes.data();
 
-    part.header.total_size = total_size;
-    part.header.layer_desc_off = header_size;
-    part.header.value_desc_off = part.header.layer_desc_off + layer_desc_size;
-    part.header.layer_io_off = part.header.value_desc_off + value_desc_size;
-    part.header.input_ref_off = part.header.layer_io_off + layer_io_size;
-    part.header.output_ref_off = part.header.input_ref_off + input_ref_size;
-    part.header.param_ref_off = part.header.output_ref_off + output_ref_size;
-    part.header.attr_blob_off = part.header.param_ref_off + param_ref_size;
-    part.header.attr_blob_size = static_cast<uint32_t>(part.attr_blob.size());
-    part.header.runtime_data_off = part.header.attr_blob_off + part.header.attr_blob_size;
+    /* PARTITION_RUNTIME region 的 offset 始终相对独立 runtime slice。 */
+    for (const ModelImageMemoryRegion& region : part.memory_regions) {
+        if (region.storage == CONFINFER_MODEL_IMAGE_STORAGE_PARTITION_RUNTIME) {
+            EXIT_ERROR_CHECK_EQ(true,
+                                region.offset > part.header.runtime_data_size ||
+                                region.size > part.header.runtime_data_size - region.offset,
+                                "ModelImage region exceeds partition runtime slice");
+        }
+    }
 
     std::memcpy(base, &part.header, sizeof(part.header));
     if (!part.layers.empty()) {
@@ -582,6 +1286,34 @@ std::vector<uint8_t> serialize_partition_image(PartitionImageData& part)
                     part.param_refs.data(),
                     part.param_refs.size() * sizeof(ModelImageParamRef));
     }
+    if (!part.execution_units.empty()) {
+        std::memcpy(base + part.header.execution_unit_off,
+                    part.execution_units.data(), execution_unit_size);
+    }
+    if (!part.execution_unit_input_refs.empty()) {
+        std::memcpy(base + part.header.execution_unit_input_ref_off,
+                    part.execution_unit_input_refs.data(), execution_unit_input_ref_size);
+    }
+    if (!part.execution_unit_output_refs.empty()) {
+        std::memcpy(base + part.header.execution_unit_output_ref_off,
+                    part.execution_unit_output_refs.data(), execution_unit_output_ref_size);
+    }
+    if (!part.memory_regions.empty()) {
+        std::memcpy(base + part.header.memory_region_off,
+                    part.memory_regions.data(), memory_region_size);
+    }
+    if (!part.transforms.empty()) {
+        std::memcpy(base + part.header.transform_off,
+                    part.transforms.data(), transform_size);
+    }
+    if (!part.computes.empty()) {
+        std::memcpy(base + part.header.compute_off,
+                    part.computes.data(), compute_size);
+    }
+    if (!part.kernel_configs.empty()) {
+        std::memcpy(base + part.header.kernel_config_off,
+                    part.kernel_configs.data(), kernel_config_size);
+    }
     if (!part.attr_blob.empty()) {
         std::memcpy(base + part.header.attr_blob_off,
                     part.attr_blob.data(),
@@ -592,37 +1324,81 @@ std::vector<uint8_t> serialize_partition_image(PartitionImageData& part)
 
 } // namespace
 
+ModelImage ModelImageBuilder::build(
+    confinfer_model_id_t model_id,
+    const std::vector<Kernel::core::ExecPartition>& parts,
+    ModelImagePlanProfile profile,
+    uint64_t reserved_phys_base,
+    uint64_t reserved_phys_size,
+    uint32_t execution_slot_count) const
+{
+    const ModelImageExecMode exec_mode =
+        profile == ModelImagePlanProfile::PARALLEL ?
+            ModelImageExecMode::TEE_PARALLEL_TRUSTSPAN :
+            ModelImageExecMode::TEE_SINGLE;
+    if (execution_slot_count == 0U) {
+        execution_slot_count =
+            profile == ModelImagePlanProfile::PARALLEL ? 2U : 1U;
+    }
+
+    return build(model_id, parts, profile, exec_mode,
+                 reserved_phys_base, reserved_phys_size, execution_slot_count);
+}
+
 ModelImage ModelImageBuilder::build(confinfer_model_id_t model_id,
                                     const std::vector<Kernel::core::ExecPartition>& parts,
+                                    ModelImagePlanProfile profile,
                                     ModelImageExecMode exec_mode,
                                     uint64_t reserved_phys_base,
-                                    uint64_t reserved_phys_size) const
+                                    uint64_t reserved_phys_size,
+                                    uint32_t execution_slot_count) const
 {
+    const bool parallel_profile = profile == ModelImagePlanProfile::PARALLEL;
+    const bool parallel_mode =
+        exec_mode == ModelImageExecMode::TEE_PARALLEL ||
+        exec_mode == ModelImageExecMode::TEE_PARALLEL_TRUSTSPAN;
+    if (execution_slot_count == 0U) {
+        execution_slot_count = parallel_profile ? 2U : 1U;
+    }
     const uint32_t partition_count = count_tee_partitions(parts);
-    const CollectedParams params = collect_tee_params(parts);
+    const CollectedParams params = collect_tee_params(parts, profile);
+    const uint32_t param_data_size = checked_u32_size(
+        params.blob.size(), "model parameter data");
+    const ModelImagePlan plan = _planner.makePlan(
+        parts, profile, params.descs, param_data_size, execution_slot_count);
     std::vector<PartitionImageData> partition_images;
-    std::vector<std::vector<uint8_t>> serialized_partitions;
-    const uint32_t partition_table_size =
-        partition_count * static_cast<uint32_t>(sizeof(ModelImagePartitionEntry));
-    const uint32_t param_desc_size =
-        static_cast<uint32_t>(params.descs.size() * sizeof(ModelImageParamDesc));
+    std::vector<std::vector<uint8_t>> serialized_partition_statics;
+    const uint32_t partition_table_size = checked_table_size(
+        partition_count, sizeof(ModelImagePartitionEntry), "partition table");
+    const uint32_t param_desc_size = checked_table_size(
+        params.descs.size(), sizeof(ModelImageParamDesc),
+        "global parameter descriptor table");
     const uint32_t header_size = static_cast<uint32_t>(sizeof(ModelImageHeader));
-    uint32_t partition_blob_size = 0;
     std::vector<uint8_t> bytes;
     ModelImageHeader header{};
     ModelImage image;
-    uint32_t partition_data_cursor = 0;
+    uint32_t static_cursor = 0;
+    uint32_t runtime_cursor = 0;
     uint32_t partition_index = 0;
 
+    EXIT_ERROR_CHECK_EQ(false, parallel_profile == parallel_mode,
+                        "ModelImage profile and execution mode are incompatible");
+
     partition_images.reserve(partition_count);
-    serialized_partitions.reserve(partition_count);
+    serialized_partition_statics.reserve(partition_count);
     for (const auto& part : parts) {
         if (part.domain() != Kernel::core::ExecutionDomain::ED_CPU_TEE) {
             continue;
         }
-        partition_images.push_back(build_partition_image(part));
-        serialized_partitions.push_back(serialize_partition_image(partition_images.back()));
-        partition_blob_size += static_cast<uint32_t>(serialized_partitions.back().size());
+        const ModelImagePartitionPlan* partition_plan = plan.findPartition(
+            static_cast<confinfer_partition_id_t>(part.id()));
+
+        EXIT_ERROR_CHECK_EQ(nullptr, partition_plan,
+                            "ModelImage plan does not contain TEE partition");
+        partition_images.push_back(build_partition_image(
+            part, *partition_plan, params.descs));
+        serialized_partition_statics.push_back(
+            serialize_partition_static(partition_images.back()));
     }
 
     header.magic = CONFINFER_MODEL_IMAGE_MAGIC;
@@ -631,41 +1407,106 @@ ModelImage ModelImageBuilder::build(confinfer_model_id_t model_id,
     header.header_size = header_size;
     header.model_id = model_id;
     header.exec_mode = static_cast<uint32_t>(exec_mode);
+    header.plan_profile = static_cast<uint32_t>(plan.profile());
+    header.execution_slot_count = plan.executionSlotCount();
     header.flags = 0;
     header.partition_count = partition_count;
-    header.partition_table_off = header_size;
+    header.partition_table_off = checked_u32_size(
+        align_up_size(header_size, CONFINFER_MODEL_IMAGE_ALIGNMENT),
+        "partition table offset");
     header.partition_table_size = partition_table_size;
-    header.param_desc_count = static_cast<uint32_t>(params.descs.size());
-    header.param_desc_off = header.partition_table_off + partition_table_size;
-    header.param_data_off = header.param_desc_off + param_desc_size;
-    header.param_data_size = static_cast<uint32_t>(params.blob.size());
+    header.param_desc_count = checked_u32_size(
+        params.descs.size(), "global parameter descriptor count");
+    header.param_desc_off = checked_u32_size(
+        align_up_size(static_cast<size_t>(header.partition_table_off) +
+                          partition_table_size,
+                      CONFINFER_MODEL_IMAGE_ALIGNMENT),
+        "parameter descriptor offset");
+    header.param_data_size = param_data_size;
     header.reserved_phys_base = reserved_phys_base;
     header.reserved_phys_size = reserved_phys_size;
-    header.total_size = header.param_data_off + header.param_data_size + partition_blob_size;
+    static_cursor = checked_u32_size(
+        align_up_size(static_cast<size_t>(header.param_desc_off) + param_desc_size,
+                      CONFINFER_MODEL_IMAGE_ALIGNMENT),
+        "partition static start");
+    for (const std::vector<uint8_t>& partition_static : serialized_partition_statics) {
+        static_cursor = checked_u32_size(
+            align_up_size(static_cursor, CONFINFER_MODEL_IMAGE_ALIGNMENT),
+            "partition static offset");
+        EXIT_ERROR_CHECK_EQ(true, partition_static.size() > UINT32_MAX - static_cursor,
+                            "ModelImage static span exceeds protocol limit");
+        static_cursor += checked_u32_size(partition_static.size(),
+                                          "partition static image");
+    }
+    header.param_data_off = checked_u32_size(
+        align_up_size(static_cursor, CONFINFER_MODEL_IMAGE_ALIGNMENT),
+        "parameter data offset");
+    EXIT_ERROR_CHECK_EQ(true, header.param_data_size > UINT32_MAX - header.param_data_off,
+                        "ModelImage parameter span exceeds protocol limit");
+    static_cursor = header.param_data_off + header.param_data_size;
+    header.static_span_size = checked_u32_size(
+        align_up_size(static_cursor, CONFINFER_MODEL_IMAGE_PAGE_SIZE),
+        "static span");
+    header.runtime_span_offset = header.static_span_size;
+
+    for (const PartitionImageData& partition_image : partition_images) {
+        runtime_cursor = checked_u32_size(
+            align_up_size(runtime_cursor, CONFINFER_MODEL_IMAGE_PAGE_SIZE),
+            "partition runtime offset");
+        EXIT_ERROR_CHECK_EQ(true,
+                            partition_image.header.runtime_data_size > UINT32_MAX - runtime_cursor,
+                            "ModelImage runtime span exceeds protocol limit");
+        runtime_cursor += partition_image.header.runtime_data_size;
+    }
+    header.runtime_span_size = checked_u32_size(
+        std::max<size_t>(
+            CONFINFER_MODEL_IMAGE_PAGE_SIZE,
+            align_up_size(runtime_cursor, CONFINFER_MODEL_IMAGE_PAGE_SIZE)),
+        "runtime span");
+    EXIT_ERROR_CHECK_EQ(true,
+                        header.runtime_span_size > UINT32_MAX - header.runtime_span_offset,
+                        "ModelImage total size exceeds protocol limit");
+    header.total_size = header.runtime_span_offset + header.runtime_span_size;
 
     bytes.resize(header.total_size, 0);
     std::memcpy(bytes.data(), &header, sizeof(header));
 
     if (partition_count > 0) {
         auto *entries = reinterpret_cast<ModelImagePartitionEntry *>(bytes.data() + header.partition_table_off);
-        partition_data_cursor = header.param_data_off + header.param_data_size;
+        static_cursor = checked_u32_size(
+            align_up_size(static_cast<size_t>(header.param_desc_off) +
+                              param_desc_size,
+                          CONFINFER_MODEL_IMAGE_ALIGNMENT),
+            "partition static start");
+        runtime_cursor = 0;
         for (size_t i = 0; i < partition_images.size(); ++i) {
             const PartitionImageData& partition_image = partition_images[i];
-            const std::vector<uint8_t>& partition_blob = serialized_partitions[i];
+            const std::vector<uint8_t>& partition_static = serialized_partition_statics[i];
             ModelImagePartitionEntry entry{};
+
+            static_cursor = checked_u32_size(
+                align_up_size(static_cursor, CONFINFER_MODEL_IMAGE_ALIGNMENT),
+                "partition static offset");
+            runtime_cursor = checked_u32_size(
+                align_up_size(runtime_cursor, CONFINFER_MODEL_IMAGE_PAGE_SIZE),
+                "partition runtime offset");
             entry.partition_id = partition_image.header.partition_id;
             entry.flags = partition_image.header.flags;
-            entry.image_off = partition_data_cursor;
-            entry.image_size = static_cast<uint32_t>(partition_blob.size());
+            entry.static_off = static_cursor;
+            entry.static_size = checked_u32_size(
+                partition_static.size(), "partition static image");
+            entry.runtime_off = header.runtime_span_offset + runtime_cursor;
+            entry.runtime_size = partition_image.header.runtime_data_size;
             entry.layer_count = partition_image.header.layer_count;
             entry.input_count = partition_image.header.input_count;
             entry.output_count = partition_image.header.output_count;
             entry.internal_count = partition_image.header.internal_count;
             entries[partition_index++] = entry;
-            std::memcpy(bytes.data() + partition_data_cursor,
-                        partition_blob.data(),
-                        partition_blob.size());
-            partition_data_cursor += static_cast<uint32_t>(partition_blob.size());
+            std::memcpy(bytes.data() + static_cursor,
+                        partition_static.data(),
+                        partition_static.size());
+            static_cursor += entry.static_size;
+            runtime_cursor += entry.runtime_size;
         }
     }
 

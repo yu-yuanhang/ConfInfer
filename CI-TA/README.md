@@ -41,13 +41,15 @@
 
 ## 当前协议层状态
 
-- 已新增 `TA_CONFINFER_CMD_EXEC_PARTITION`
-- 已定义 `confinfer_partition_req_t`
-- 已定义 `confinfer_layer_desc_t`
-- 已定义 `confinfer_partition_rsp_t`
-- host 侧已可通过 memref 发送一个 execution unit 的基础描述
-- TA 侧当前只做协议校验和回包，不做真实算子执行
-- bridge 安装与运行时装配逻辑已经移回 `CI-CA`，这里仅保留通信与协议
+- ModelImage prepare、TrustSpan 映射/冻结、partition execute 和 unload 已接入真实 TA runtime/backend。
+- ModelImage v1.21 只描述 execution unit、compute range 和 tile shape，不携带 REE 可投递的 task DAG。
+- `ta/include/confinfer_ta_config.h` 中的
+  `CONFINFER_PARALLEL_CURSOR_CLAIM_TILES` 控制一次原子 cursor 领取的连续 tile 数；默认 `1`，
+  保持细粒度动态均衡。可在性能消融构建中改为 `4` 等值，但并行执行不能关闭 cursor 的原子性。
+- REE worker pool 的每个 execution slot 每次推理只进入 TEE 一次；所有 slot 在 TEE 内按 compute
+  phase 同步，并通过受保护的 `PARALLEL_CONTROL` 原子领取 tile，执行结束后一次返回。
+- REE 只选择 execution slot 数量，不提交 kernel、地址、generation 或 tile identity。TEE prepare
+  负责 Image、范围和内存安全验证，运行时热路径不重复验证 REE 调度状态。
 
 ## 常用操作
 

@@ -82,6 +82,12 @@ public:
     void execute(const ExecPartition& part, ExecContext_t* ctx) override;
     void resetRuntime(ExecContext_t* ctx, bool strict) override;
 
+    // Image plan 是 REE 对本次实验路径的选择. 必须在 prepare 前固定.
+    void setImagePlanProfile(Kernel::image::ModelImagePlanProfile profile);
+    Kernel::image::ModelImagePlanProfile imagePlanProfile() const;
+    void setParallelWorkerCount(uint32_t worker_count);
+    uint32_t parallelWorkerCount() const { return _parallelWorkerCount; }
+
 private:
     bool loadRuntime(confinfer_model_id_t model_id,
                      const std::vector<ExecPartition>& parts);
@@ -92,6 +98,8 @@ private:
 
     std::unique_ptr<Kernel::bridges::ExecBridge_TEE> _bridge;
     Kernel::image::ModelImageBuilder _imageBuilder;
+    Kernel::image::ModelImagePlanProfile _imagePlanProfile;
+    uint32_t _parallelWorkerCount;
     Kernel::image::ModelImage _runtimeImage;
     bool _runtimeLoaded;
     confinfer_model_id_t _loadedModelId;

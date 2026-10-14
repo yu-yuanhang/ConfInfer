@@ -46,8 +46,8 @@
 /* Provisioned stack size */
 #define TA_STACK_SIZE			(2 * 1024)
 
-/* Provisioned heap size for TEE_Malloc() and friends */
-#define TA_DATA_SIZE			(8 * 1024 * 1024)
+/* Four isolated instances must coexist in the 32 MiB FVP trusted DRAM. */
+#define TA_DATA_SIZE			(4 * 1024 * 1024)
 
 /* The gpd.ta.version property */
 #define TA_VERSION	"1.0"

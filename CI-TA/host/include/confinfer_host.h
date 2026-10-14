@@ -6,7 +6,7 @@
 
 #include <tee_client_api.h>
 
-#include <conf_infer_ta.h>
+#include <confinfer_ta_abi.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -79,6 +79,72 @@ TEEC_Result confinfer_teec_unload_model(confinfer_teec_client_t *client,
                                         const confinfer_unload_model_req_t *req,
                                         confinfer_unload_model_rsp_t *rsp,
                                         uint32_t *err_origin);
+
+/* 阶段 5.0 的固定 VA 共享 TrustSpan 生命周期接口。 */
+TEEC_Result confinfer_teec_parallel_platform_create(
+    confinfer_teec_client_t *client,
+    const confinfer_parallel_platform_create_req_t *req,
+    confinfer_parallel_platform_rsp_t *rsp,
+    uint32_t *err_origin);
+TEEC_Result confinfer_teec_parallel_platform_attach(
+    confinfer_teec_client_t *client,
+    const confinfer_parallel_platform_handle_req_t *req,
+    confinfer_parallel_platform_rsp_t *rsp,
+    uint32_t *err_origin);
+TEEC_Result confinfer_teec_parallel_platform_detach(
+    confinfer_teec_client_t *client,
+    const confinfer_parallel_platform_handle_req_t *req,
+    confinfer_parallel_platform_rsp_t *rsp,
+    uint32_t *err_origin);
+TEEC_Result confinfer_teec_parallel_platform_release(
+    confinfer_teec_client_t *client,
+    const confinfer_parallel_platform_handle_req_t *req,
+    confinfer_parallel_platform_rsp_t *rsp,
+    uint32_t *err_origin);
+/* value-only 握手：timeout_ms 是等待对方的上限，不是固定忙等时间；输出安全侧起止毫秒。 */
+TEEC_Result confinfer_teec_parallel_platform_spin(
+    confinfer_teec_client_t *client,
+    uint32_t timeout_ms,
+    uint32_t *start_ms,
+    uint32_t *end_ms,
+    uint32_t *err_origin);
+/* 仅用于测试：验证已附着 worker 实例异常退出时的清理。 */
+TEEC_Result confinfer_teec_parallel_platform_panic(
+    confinfer_teec_client_t *client,
+    uint32_t *err_origin);
+TEEC_Result confinfer_teec_parallel_platform_freeze_layout(
+    confinfer_teec_client_t *client,
+    const confinfer_parallel_platform_freeze_req_t *req,
+    uint32_t *err_origin);
+
+TEEC_Result confinfer_teec_parallel_capability(
+    confinfer_teec_client_t *client,
+    uint32_t *max_workers,
+    uint32_t *err_origin);
+TEEC_Result confinfer_teec_parallel_execute(
+    confinfer_teec_client_t *client,
+    const confinfer_parallel_execute_req_t *req,
+    const void *input_blob,
+    size_t input_blob_size,
+    void *output_blob,
+    size_t output_blob_size,
+    confinfer_parallel_execute_rsp_t *rsp,
+    uint32_t *err_origin);
+TEEC_Result confinfer_teec_parallel_worker(
+    confinfer_teec_client_t *client,
+    const confinfer_parallel_worker_req_t *req,
+    confinfer_parallel_worker_rsp_t *rsp,
+    uint32_t *err_origin);
+TEEC_Result confinfer_teec_attach_model(
+    confinfer_teec_client_t *client,
+    const confinfer_model_lease_req_t *req,
+    confinfer_model_lease_rsp_t *rsp,
+    uint32_t *err_origin);
+TEEC_Result confinfer_teec_detach_model(
+    confinfer_teec_client_t *client,
+    const confinfer_model_lease_req_t *req,
+    confinfer_model_lease_rsp_t *rsp,
+    uint32_t *err_origin);
 
 #ifdef __cplusplus
 }

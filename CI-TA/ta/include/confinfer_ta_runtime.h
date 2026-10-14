@@ -35,7 +35,16 @@ typedef struct {
     const confinfer_model_image_value_ref_t *input_refs;
     const confinfer_model_image_value_ref_t *output_refs;
     const confinfer_model_image_param_ref_t *param_refs;
+    const confinfer_model_image_execution_unit_t *execution_units;
+    const confinfer_model_image_value_ref_t *execution_unit_input_refs;
+    const confinfer_model_image_value_ref_t *execution_unit_output_refs;
+    const confinfer_model_image_memory_region_t *memory_regions;
+    const confinfer_model_image_transform_t *transforms;
+    const confinfer_model_image_compute_t *computes;
+    const confinfer_model_image_kernel_config_t *kernel_configs;
     const uint8_t *attr_blob;
+    uint8_t *runtime_base;
+    uint32_t runtime_size;
 } ta_partition_image_view_t;
 
 typedef struct {
@@ -49,6 +58,7 @@ typedef struct {
     uint32_t dtype;
     uint32_t location;
     uint32_t flags;
+    uint32_t layout;
     uint32_t byte_size;
     void *ptr;
 } ta_data_t;
@@ -57,6 +67,8 @@ struct ta_value {
     /*
      * 即使 data 可以指回 image 仍保留 ta_value 运行时语义对象
      * 因为执行辅助函数仍需要稳定且带类型的句柄
+     * 融合 unit 的内部 value 例外. 它保留图语义 但 data.ptr 为 NULL.
+     * prepare 已验证该 value 不会进入普通 backend.
      */
     confinfer_value_id_t value_id;
     confinfer_layer_id_t producer_layer_id;
@@ -94,6 +106,8 @@ struct ta_layer {
     const confinfer_model_image_param_ref_t *param_refs;
     uint32_t param_begin;
     ta_layer_attr_t attr;
+    void *workspace;
+    uint32_t workspace_bytes;
 };
 
 struct ta_param {
@@ -121,6 +135,25 @@ struct ta_partition {
     uint32_t internal_count;
     uint32_t value_count;
     uint32_t param_count;
+    /*
+     * 计划表始终直接指向 model image。每次 invocation 另行创建短生命周期
+     * per-tile state，因此 partition 不保存跨调用的 scheduler 状态。
+     */
+    uint32_t execution_unit_count;
+    uint32_t compute_count;
+    uint32_t kernel_config_count;
+    uint32_t memory_region_count;
+    uint32_t transform_count;
+    const confinfer_model_image_execution_unit_t *execution_units;
+    const confinfer_model_image_compute_t *computes;
+    const confinfer_model_image_kernel_config_t *kernel_configs;
+    const confinfer_model_image_memory_region_t *memory_regions;
+    const confinfer_model_image_transform_t *transforms;
+    const uint8_t *static_base;
+    uint8_t *runtime_base;
+    uint32_t runtime_size;
+    uint8_t *parallel_control_base;
+    uint32_t parallel_control_size;
     ta_layer_t *layers;
     ta_value_t *values;
     ta_param_t *params;
@@ -141,7 +174,10 @@ struct ta_model {
     void *image_data;
     uint32_t image_size;
     uint32_t image_owned;
+    /* Worker leases validate and materialize views without prepare-time writes. */
+    uint32_t worker_view;
     size_t image_mapping_size;
+    uint32_t span_handle;
 };
 
 typedef struct {
@@ -167,6 +203,10 @@ TEE_Result ta_model_attach_image(ta_model_t *model,
                                  void *image_data,
                                  size_t image_size,
                                  size_t image_mapping_size);
+TEE_Result ta_model_attach_worker_image(ta_model_t *model,
+                                        void *image_data,
+                                        size_t image_size,
+                                        size_t image_mapping_size);
 void ta_model_release(ta_model_t *model);
 
 const confinfer_model_image_header_t *ta_model_image_header(const ta_model_t *model);
@@ -175,7 +215,7 @@ const confinfer_model_image_partition_entry_t *ta_model_partition_entry(
     confinfer_partition_id_t partition_id);
 const confinfer_model_image_param_desc_t *ta_model_param_descs(const ta_model_t *model);
 const uint8_t *ta_model_param_data(const ta_model_t *model);
-const uint8_t *ta_model_partition_image_data(
+const uint8_t *ta_model_partition_static_data(
     const ta_model_t *model,
     const confinfer_model_image_partition_entry_t *entry);
 const confinfer_model_image_param_desc_t *ta_model_find_param_desc(
@@ -187,7 +227,7 @@ TEE_Result ta_model_open_partition_image(const ta_model_t *model,
                                          confinfer_partition_id_t partition_id,
                                          ta_partition_image_view_t *view);
 
-TEE_Result ta_model_materialize_partition(const ta_model_t *model,
+TEE_Result ta_model_materialize_partition(ta_model_t *model,
                                           confinfer_partition_id_t partition_id,
                                           ta_partition_t *part);
 ta_partition_t *ta_model_find_partition(ta_model_t *model,
@@ -195,5 +235,31 @@ ta_partition_t *ta_model_find_partition(ta_model_t *model,
 void ta_partition_release(ta_partition_t *part);
 ta_value_t *ta_partition_find_value_by_id(ta_partition_t *part,
                                           confinfer_value_id_t value_id);
+
+TEE_Result ta_runtime_initialize_execution_regions(ta_model_t *model,
+                                                   ta_partition_t *part);
+TEE_Result ta_runtime_execute_setup_range(
+    ta_model_t *model, ta_partition_t *part,
+    const confinfer_model_image_compute_t *compute,
+    uint32_t range_begin, uint32_t range_size);
+
+TEE_Result ta_runtime_partition_input_bytes(const ta_partition_t *part,
+                                            uint32_t *byte_size);
+TEE_Result ta_runtime_partition_output_bytes(const ta_partition_t *part,
+                                             uint32_t *byte_size);
+TEE_Result ta_runtime_import_partition_inputs(ta_partition_t *part,
+                                              const uint8_t *input_blob,
+                                              uint32_t input_blob_size);
+TEE_Result ta_runtime_export_partition_outputs(const ta_partition_t *part,
+                                               uint8_t *output_blob,
+                                               uint32_t output_blob_size);
+
+/* 返回 Image 中某个已验证 region 的起始地址. backend 不自行解释 image offset. */
+void *ta_runtime_region_data(ta_model_t *model,
+                             ta_partition_t *part,
+                             uint32_t region_id,
+                             uint32_t min_size);
+
+bool ta_model_invocations_are_quiescent(const ta_model_t *model);
 
 #endif

@@ -300,3 +300,48 @@ TEE_Result ta_execute_concat_fp32(ta_layer_exec_ctx_t *ctx)
     }
     return TEE_SUCCESS;
 }
+
+TEE_Result ta_execute_concat_x32_copy_nc_range(ta_layer_exec_ctx_t *ctx,
+                                                uint32_t begin, uint32_t count)
+{
+    const confinfer_model_image_axis_attr_t *attr = NULL;
+    ta_value_t *output = NULL;
+    int32_t axis = 0;
+    uint32_t outer = 1U, inner = 1U, axis_offset = 0U;
+
+    if (!ctx || !ctx->layer || !ctx->layer->input_value_count ||
+        ctx->layer->output_value_count != 1U || !count)
+        return TEE_ERROR_BAD_PARAMETERS;
+    attr = (const confinfer_model_image_axis_attr_t *)ta_backend_attr(ctx, sizeof(*attr));
+    output = ta_backend_output(ctx, 0);
+    if (!attr || !output || !output->data.ptr || output->data.dtype != CONFINFER_DTYPE_FP32 ||
+        !output->data.shape.ndim) return TEE_ERROR_BAD_PARAMETERS;
+    axis = attr->dim;
+    if (axis < 0) axis += (int32_t)output->data.shape.ndim;
+    if (axis < 0 || axis >= (int32_t)output->data.shape.ndim)
+        return TEE_ERROR_BAD_PARAMETERS;
+    for (uint32_t i = 0; i < (uint32_t)axis; ++i) outer *= output->data.shape.dims[i];
+    for (uint32_t i = (uint32_t)axis + 1U; i < output->data.shape.ndim; ++i)
+        inner *= output->data.shape.dims[i];
+    if (begin >= outer || count > outer - begin) return TEE_ERROR_BAD_PARAMETERS;
+
+    for (uint32_t input_index = 0; input_index < ctx->layer->input_value_count; ++input_index) {
+        ta_value_t *input = ta_backend_input(ctx, input_index);
+        uint32_t axis_dim = 0U;
+        if (!input || !input->data.ptr || input->data.dtype != CONFINFER_DTYPE_FP32 ||
+            input->data.shape.ndim != output->data.shape.ndim)
+            return TEE_ERROR_BAD_PARAMETERS;
+        for (uint32_t i = 0; i < input->data.shape.ndim; ++i)
+            if (i != (uint32_t)axis && input->data.shape.dims[i] != output->data.shape.dims[i])
+                return TEE_ERROR_BAD_PARAMETERS;
+        axis_dim = input->data.shape.dims[(uint32_t)axis];
+        for (uint32_t row = begin; row < begin + count; ++row)
+            TEE_MemMove((float *)output->data.ptr +
+                            ((uint64_t)row * output->data.shape.dims[(uint32_t)axis] + axis_offset) * inner,
+                        (const float *)input->data.ptr + (uint64_t)row * axis_dim * inner,
+                        (size_t)axis_dim * inner * sizeof(float));
+        axis_offset += axis_dim;
+    }
+    return axis_offset == output->data.shape.dims[(uint32_t)axis] ?
+        TEE_SUCCESS : TEE_ERROR_BAD_PARAMETERS;
+}

@@ -221,6 +221,27 @@ void execute_add(core::Layer *layer, core::ExecContext_t *ctx) {
                    add->alpha());
 }
 
+void prepare_mul(core::Layer *layer) {
+    auto* mul = checked_layer<core::Mul_L>(layer, "Mul");
+    EXIT_ERROR_CHECK_EQ(nullptr, mul->output().data.ptr, "Mul output ptr is nullptr");
+}
+
+void execute_mul(core::Layer *layer, core::ExecContext_t *ctx) {
+    (void)ctx;
+    auto* mul = layer->impl<core::Mul_L>();
+    core::Value_t& lhs = mul->input(0);
+    core::Value_t& rhs = mul->input(1);
+    core::Value_t& output = mul->output();
+    const FLOAT* a = static_cast<const FLOAT*>(lhs.data.ptr);
+    const FLOAT* b = static_cast<const FLOAT*>(rhs.data.ptr);
+    FLOAT* dst = static_cast<FLOAT*>(output.data.ptr);
+    EXIT_ERROR_CHECK_EQ(nullptr, a, "Mul lhs ptr is nullptr");
+    EXIT_ERROR_CHECK_EQ(nullptr, b, "Mul rhs ptr is nullptr");
+    for (UINT i = 0; i < lhs.data.shape.size; ++i) {
+        dst[i] = a[i] * b[i];
+    }
+}
+
 void prepare_biasadd(core::Layer *layer) {
     auto* biasadd = checked_layer<core::BiasAdd_L>(layer, "BiasAdd");
     core::Value_t& input = biasadd->input(0);

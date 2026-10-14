@@ -1,12 +1,20 @@
 #include <stdbool.h>
+#include <stdint.h>
 
 #include <tee_internal_api.h>
 #include <tee_internal_api_extensions.h>
 
+#include <backend/confinfer_ta_backend_common.h>
 #include <confinfer_ta_runtime.h>
+#include <confinfer_ta_timer.h>
+#include <internal/confinfer_ta_runtime_internal.h>
 
 static ta_model_store_t g_model_store;
 
+/*
+ * compute 表来自不可信 Image。限制只约束单个 partition 的静态描述规模，
+ * 不约束 tensor 字节数；这样 prepare 的验证内存和最坏循环次数都有上界。
+ */
 /*
  * image 描述符规整为较小的 runtime 数据形态
  * 避免 backend 在执行期间反复解析原始 image 结构
@@ -26,6 +34,7 @@ static void ta_data_init_from_value_desc(ta_data_t *dst,
     dst->dtype = src->dtype;
     dst->location = src->location;
     dst->flags = src->flags;
+    dst->layout = src->layout;
     dst->byte_size = src->byte_size;
     dst->ptr = buffer;
 }
@@ -45,6 +54,7 @@ static void ta_data_init_from_param_desc(ta_data_t *dst,
     dst->dtype = src->dtype;
     dst->location = src->location;
     dst->flags = src->flags;
+    dst->layout = src->layout;
     dst->byte_size = src->byte_size;
     dst->ptr = (void *)buffer;
 }
@@ -89,7 +99,9 @@ static void ta_release_model_image(ta_model_t *model)
     model->image_data = NULL;
     model->image_size = 0;
     model->image_owned = 0;
+    model->worker_view = 0;
     model->image_mapping_size = 0;
+    model->span_handle = 0;
     model->partition_count = 0;
     model->param_count = 0;
     model->is_registered = 0;
@@ -100,6 +112,65 @@ static bool image_range_ok(size_t total_size, size_t offset, size_t span)
     return offset <= total_size && span <= total_size - offset;
 }
 
+static bool image_offset_is_aligned(uint32_t offset)
+{
+    return offset % CONFINFER_MODEL_IMAGE_ALIGNMENT == 0;
+}
+
+static bool image_pointer_is_aligned(const void *pointer)
+{
+    return pointer && (uintptr_t)pointer % CONFINFER_MODEL_IMAGE_ALIGNMENT == 0;
+}
+
+static bool image_align_up_u32(uint32_t value, uint32_t alignment,
+                               uint32_t *aligned)
+{
+    if (!aligned || !alignment || value > UINT32_MAX - (alignment - 1u)) {
+        return false;
+    }
+    *aligned = (value + alignment - 1u) / alignment * alignment;
+    return true;
+}
+
+static bool image_mul_u32(uint32_t count, uint32_t element_size,
+                          uint32_t *span)
+{
+    if (!span || (element_size && count > UINT32_MAX / element_size)) {
+        return false;
+    }
+    *span = count * element_size;
+    return true;
+}
+
+bool ta_runtime_align_up_u32(uint32_t value, uint32_t alignment,
+                             uint32_t *aligned)
+{
+    return image_align_up_u32(value, alignment, aligned);
+}
+
+bool ta_runtime_mul_u32(uint32_t count, uint32_t element_size,
+                        uint32_t *result)
+{
+    return image_mul_u32(count, element_size, result);
+}
+
+/* 按 writer 的固定顺序重算一个对齐块，拒绝范围内空洞、重叠和重排。 */
+static bool image_take_aligned_block(uint32_t *cursor, uint32_t actual_offset,
+                                     uint32_t span, uint32_t limit)
+{
+    uint32_t expected_offset = 0;
+
+    if (!cursor || !image_align_up_u32(*cursor,
+                                       CONFINFER_MODEL_IMAGE_ALIGNMENT,
+                                       &expected_offset) ||
+        actual_offset != expected_offset || actual_offset > limit ||
+        span > limit - actual_offset) {
+        return false;
+    }
+    *cursor = actual_offset + span;
+    return true;
+}
+
 static TEE_Result validate_model_image_header(const confinfer_model_image_header_t *hdr,
                                               size_t image_size)
 {
@@ -107,6 +178,9 @@ static TEE_Result validate_model_image_header(const confinfer_model_image_header
     const confinfer_model_image_partition_entry_t *entries = NULL;
     uint32_t table_span = 0;
     uint32_t param_desc_span = 0;
+    uint32_t expected_static = 0;
+    uint32_t expected_runtime = 0;
+    uint32_t runtime_used = 0;
 
     if (!hdr) {
         return TEE_ERROR_BAD_PARAMETERS;
@@ -116,43 +190,167 @@ static TEE_Result validate_model_image_header(const confinfer_model_image_header
         hdr->version_minor != CONFINFER_MODEL_IMAGE_VERSION_MINOR ||
         hdr->header_size < sizeof(*hdr) ||
         hdr->total_size != image_size ||
-        hdr->model_id == CONFINFER_INVALID_MODEL_ID) {
+        hdr->model_id == CONFINFER_INVALID_MODEL_ID ||
+        !hdr->execution_slot_count ||
+        hdr->execution_slot_count > CONFINFER_PARALLEL_MAX_WORKERS ||
+        hdr->reserved0 ||
+        !image_pointer_is_aligned(hdr)) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
-    table_span = hdr->partition_count * sizeof(*entries);
-    param_desc_span = hdr->param_desc_count * sizeof(confinfer_model_image_param_desc_t);
-    if (hdr->partition_table_size != table_span) {
+    if (hdr->header_size != sizeof(*hdr) ||
+        !hdr->static_span_size || !hdr->runtime_span_size ||
+        hdr->static_span_size != hdr->runtime_span_offset ||
+        hdr->static_span_size % CONFINFER_MODEL_IMAGE_PAGE_SIZE != 0 ||
+        hdr->runtime_span_offset % CONFINFER_MODEL_IMAGE_PAGE_SIZE != 0 ||
+        hdr->runtime_span_size % CONFINFER_MODEL_IMAGE_PAGE_SIZE != 0 ||
+        !image_range_ok(image_size, hdr->runtime_span_offset,
+                        hdr->runtime_span_size) ||
+        hdr->runtime_span_size != hdr->total_size - hdr->runtime_span_offset) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
-    if (hdr->header_size != sizeof(*hdr)) {
+
+    /* profile 选择 Image 执行语义，exec_mode 必须声明匹配的入口。 */
+    if (hdr->plan_profile != CONFINFER_MODEL_IMAGE_PLAN_REFERENCE &&
+        hdr->plan_profile != CONFINFER_MODEL_IMAGE_PLAN_SINGLE_CORE &&
+        hdr->plan_profile != CONFINFER_MODEL_IMAGE_PLAN_SINGLE_CORE_FUSED &&
+        hdr->plan_profile != CONFINFER_MODEL_IMAGE_PLAN_DYNAMIC_DATA &&
+        hdr->plan_profile != CONFINFER_MODEL_IMAGE_PLAN_PARALLEL) {
+        return TEE_ERROR_NOT_SUPPORTED;
+    }
+    if ((hdr->plan_profile == CONFINFER_MODEL_IMAGE_PLAN_PARALLEL &&
+         hdr->exec_mode != CONFINFER_MODEL_IMAGE_EXEC_TEE_PARALLEL &&
+         hdr->exec_mode !=
+             CONFINFER_MODEL_IMAGE_EXEC_TEE_PARALLEL_TRUSTSPAN) ||
+        (hdr->plan_profile != CONFINFER_MODEL_IMAGE_PLAN_PARALLEL &&
+         hdr->exec_mode != CONFINFER_MODEL_IMAGE_EXEC_TEE_SINGLE)) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
-    if (!image_range_ok(image_size, hdr->partition_table_off, table_span) ||
-        !image_range_ok(image_size, hdr->param_desc_off, param_desc_span) ||
-        !image_range_ok(image_size, hdr->param_data_off, hdr->param_data_size)) {
+    if (hdr->plan_profile != CONFINFER_MODEL_IMAGE_PLAN_PARALLEL &&
+        hdr->execution_slot_count != 1U) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+
+    if (!image_mul_u32(hdr->partition_count, sizeof(*entries), &table_span) ||
+        !image_mul_u32(hdr->param_desc_count,
+                       sizeof(confinfer_model_image_param_desc_t),
+                       &param_desc_span)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    if (hdr->partition_table_size != table_span ||
+        !image_align_up_u32(sizeof(*hdr), CONFINFER_MODEL_IMAGE_ALIGNMENT,
+                            &expected_static) ||
+        hdr->partition_table_off != expected_static) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    if (!image_align_up_u32(hdr->partition_table_off + table_span,
+                            CONFINFER_MODEL_IMAGE_ALIGNMENT,
+                            &expected_static) ||
+        hdr->param_desc_off != expected_static) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    if (!image_range_ok(hdr->static_span_size, hdr->partition_table_off, table_span) ||
+        !image_range_ok(hdr->static_span_size, hdr->param_desc_off, param_desc_span) ||
+        !image_range_ok(hdr->static_span_size, hdr->param_data_off,
+                        hdr->param_data_size) ||
+        !image_offset_is_aligned(hdr->partition_table_off) ||
+        !image_offset_is_aligned(hdr->param_desc_off) ||
+        !image_offset_is_aligned(hdr->param_data_off)) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
     entries = (const confinfer_model_image_partition_entry_t *)
         (((const uint8_t *)hdr) + hdr->partition_table_off);
-    for (i = 0; i < hdr->partition_count; ++i) {
-        const confinfer_partition_image_header_t *part_hdr = NULL;
+    {
+        const confinfer_model_image_param_desc_t *descs =
+            (const confinfer_model_image_param_desc_t *)
+            (((const uint8_t *)hdr) + hdr->param_desc_off);
+        uint32_t param_cursor = 0;
 
-        if (entries[i].partition_id == CONFINFER_INVALID_PARTITION_ID ||
-            !image_range_ok(image_size, entries[i].image_off, entries[i].image_size) ||
-            entries[i].image_size < sizeof(*part_hdr)) {
+        for (i = 0; i < hdr->param_desc_count; ++i) {
+            if (descs[i].param_id == CONFINFER_INVALID_PARAM_ID ||
+                descs[i].storage_size < descs[i].byte_size ||
+                !image_take_aligned_block(&param_cursor,
+                                          descs[i].data_offset,
+                                          descs[i].storage_size,
+                                          hdr->param_data_size)) {
+                return TEE_ERROR_BAD_PARAMETERS;
+            }
+            for (uint32_t j = 0; j < i; ++j) {
+                if (descs[j].param_id == descs[i].param_id) {
+                    return TEE_ERROR_BAD_PARAMETERS;
+                }
+            }
+        }
+        if (param_cursor != hdr->param_data_size) {
             return TEE_ERROR_BAD_PARAMETERS;
         }
+    }
+    if (!image_align_up_u32(hdr->param_desc_off + param_desc_span,
+                            CONFINFER_MODEL_IMAGE_ALIGNMENT,
+                            &expected_static)) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    expected_runtime = hdr->runtime_span_offset;
+    for (i = 0; i < hdr->partition_count; ++i) {
+        const confinfer_partition_image_header_t *part_hdr = NULL;
+        uint32_t j = 0;
+
+        if (!image_align_up_u32(expected_static, CONFINFER_MODEL_IMAGE_ALIGNMENT,
+                                &expected_static) ||
+            !image_align_up_u32(expected_runtime, CONFINFER_MODEL_IMAGE_PAGE_SIZE,
+                                &expected_runtime) ||
+            entries[i].partition_id == CONFINFER_INVALID_PARTITION_ID ||
+            entries[i].static_off != expected_static ||
+            entries[i].runtime_off != expected_runtime ||
+            entries[i].static_size < sizeof(*part_hdr) ||
+            !entries[i].runtime_size ||
+            !image_offset_is_aligned(entries[i].static_off) ||
+            entries[i].runtime_off % CONFINFER_MODEL_IMAGE_PAGE_SIZE != 0 ||
+            entries[i].runtime_size % CONFINFER_MODEL_IMAGE_PAGE_SIZE != 0 ||
+            !image_range_ok(hdr->static_span_size, entries[i].static_off,
+                            entries[i].static_size) ||
+            entries[i].runtime_off < hdr->runtime_span_offset ||
+            !image_range_ok(image_size, entries[i].runtime_off,
+                            entries[i].runtime_size)) {
+            return TEE_ERROR_BAD_PARAMETERS;
+        }
+        for (j = 0; j < i; ++j) {
+            if (entries[j].partition_id == entries[i].partition_id) {
+                return TEE_ERROR_BAD_PARAMETERS;
+            }
+        }
         part_hdr = (const confinfer_partition_image_header_t *)
-            (((const uint8_t *)hdr) + entries[i].image_off);
+            (((const uint8_t *)hdr) + entries[i].static_off);
         if (part_hdr->magic != CONFINFER_PARTITION_IMAGE_MAGIC ||
             part_hdr->version_major != CONFINFER_MODEL_IMAGE_VERSION_MAJOR ||
             part_hdr->version_minor != CONFINFER_MODEL_IMAGE_VERSION_MINOR ||
             part_hdr->partition_id != entries[i].partition_id ||
-            part_hdr->total_size != entries[i].image_size) {
+            part_hdr->static_size != entries[i].static_size ||
+            part_hdr->runtime_data_size != entries[i].runtime_size) {
             return TEE_ERROR_BAD_PARAMETERS;
         }
+        if (entries[i].static_size > UINT32_MAX - expected_static ||
+            entries[i].runtime_size > UINT32_MAX - expected_runtime) {
+            return TEE_ERROR_BAD_PARAMETERS;
+        }
+        expected_static += entries[i].static_size;
+        expected_runtime += entries[i].runtime_size;
+    }
+    runtime_used = expected_runtime - hdr->runtime_span_offset;
+    if (!image_align_up_u32(expected_static, CONFINFER_MODEL_IMAGE_ALIGNMENT,
+                            &expected_static) ||
+        hdr->param_data_off != expected_static ||
+        hdr->param_data_size > UINT32_MAX - hdr->param_data_off ||
+        !image_align_up_u32(hdr->param_data_off + hdr->param_data_size,
+                            CONFINFER_MODEL_IMAGE_PAGE_SIZE,
+                            &expected_static) ||
+        expected_static != hdr->static_span_size ||
+        !image_align_up_u32(runtime_used, CONFINFER_MODEL_IMAGE_PAGE_SIZE,
+                            &expected_runtime) ||
+        (runtime_used ? expected_runtime : CONFINFER_MODEL_IMAGE_PAGE_SIZE) !=
+            hdr->runtime_span_size) {
+        return TEE_ERROR_BAD_PARAMETERS;
     }
 
     return TEE_SUCCESS;
@@ -249,7 +447,8 @@ static TEE_Result ta_model_install_image(
     void *image_data,
     size_t image_size,
     size_t image_mapping_size,
-    uint32_t image_owned)
+    uint32_t image_owned,
+    uint32_t worker_view)
 {
     const confinfer_model_image_header_t *hdr =
         (const confinfer_model_image_header_t *)image_data;
@@ -265,6 +464,7 @@ static TEE_Result ta_model_install_image(
     model->image_data = image_data;
     model->image_size = (uint32_t)image_size;
     model->image_owned = image_owned;
+    model->worker_view = worker_view;
     model->image_mapping_size = image_mapping_size;
     model->is_registered = 1;
     if (model->partition_count == 0) {
@@ -317,7 +517,8 @@ TEE_Result ta_model_load_image(ta_model_t *model,
     }
     TEE_MemMove(image_copy, image_data, image_size);
 
-    return ta_model_install_image(model, image_copy, image_size, image_size, 1);
+    return ta_model_install_image(model, image_copy, image_size, image_size, 1,
+                                  0);
 }
 
 // TrustSpan 后续调用 ta_model_attach_image() 时不分配 不复制
@@ -342,7 +543,27 @@ TEE_Result ta_model_attach_image(ta_model_t *model,
     }
 
     return ta_model_install_image(model, image_data, image_size,
-                                  image_mapping_size, 0);
+                                  image_mapping_size, 0, 0);
+}
+
+TEE_Result ta_model_attach_worker_image(ta_model_t *model,
+                                        void *image_data,
+                                        size_t image_size,
+                                        size_t image_mapping_size)
+{
+    const confinfer_model_image_header_t *header = image_data;
+    TEE_Result result = TEE_SUCCESS;
+
+    if (!model || !image_data || image_size < sizeof(*header) ||
+        image_mapping_size < image_size || header->model_id != model->model_id) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    result = validate_model_image_header(header, image_size);
+    if (result != TEE_SUCCESS) {
+        return result;
+    }
+    return ta_model_install_image(model, image_data, image_size,
+                                  image_mapping_size, 0, 1);
 }
 
 const confinfer_model_image_header_t *ta_model_image_header(const ta_model_t *model)
@@ -395,16 +616,16 @@ const uint8_t *ta_model_param_data(const ta_model_t *model)
     return ((const uint8_t *)hdr) + hdr->param_data_off;
 }
 
-const uint8_t *ta_model_partition_image_data(
+const uint8_t *ta_model_partition_static_data(
     const ta_model_t *model,
     const confinfer_model_image_partition_entry_t *entry)
 {
     const confinfer_model_image_header_t *hdr = ta_model_image_header(model);
 
-    if (!hdr || !entry || entry->image_size == 0) {
+    if (!hdr || !entry || entry->static_size == 0) {
         return NULL;
     }
-    return ((const uint8_t *)hdr) + entry->image_off;
+    return ((const uint8_t *)hdr) + entry->static_off;
 }
 
 const confinfer_model_image_param_desc_t *ta_model_find_param_desc(
@@ -438,12 +659,879 @@ const void *ta_model_param_buffer(const ta_model_t *model,
     if (desc->byte_size == 0) {
         return NULL;
     }
-    if (!data ||
+    if (!data || desc->storage_size < desc->byte_size ||
+        !image_offset_is_aligned(desc->data_offset) ||
         desc->data_offset > hdr->param_data_size ||
-        desc->byte_size > hdr->param_data_size - desc->data_offset) {
+        desc->storage_size > hdr->param_data_size - desc->data_offset) {
         return NULL;
     }
     return data + desc->data_offset;
+}
+
+static bool reference_value_ref_slice_matches(
+    const confinfer_model_image_value_ref_t *actual,
+    const confinfer_model_image_value_ref_t *expected,
+    uint32_t count)
+{
+    uint32_t i = 0;
+
+    for (i = 0; i < count; ++i) {
+        if (actual[i].value_id != expected[i].value_id) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * 普通 unit 仍按单 layer 校验. fused unit 只接受当前实现的
+ * Linear -> ReLU 组合。compute range 可以顺序执行或由 TEE-resident
+ * execution slots 并行领取 tile。
+ */
+static const confinfer_model_image_memory_region_t *find_memory_region(
+    const ta_partition_image_view_t *view, uint32_t region_id)
+{
+    uint32_t i = 0;
+
+    for (i = 0; i < view->header->memory_region_count; ++i) {
+        if (view->memory_regions[i].region_id == region_id) {
+            return &view->memory_regions[i];
+        }
+    }
+    return NULL;
+}
+
+static bool is_packed_linear_kernel(uint32_t kernel_id)
+{
+    return kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_LINEAR_FP32_PACKED_NEON_4X8;
+}
+
+static bool is_fused_linear_relu_kernel(uint32_t kernel_id)
+{
+    return kernel_id ==
+        CONFINFER_MODEL_IMAGE_KERNEL_LINEAR_RELU_FP32_PACKED_NEON_4X8;
+}
+
+static bool is_fused_conv_relu_kernel(uint32_t kernel_id)
+{
+    return kernel_id ==
+               CONFINFER_MODEL_IMAGE_KERNEL_CONV2D_RELU_FP32_INDIRECTION_IGEMM ||
+           kernel_id ==
+               CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_RELU_FP32_9P8C_NEONFMA;
+}
+
+static bool is_packed_conv2d_kernel(uint32_t kernel_id)
+{
+    return kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_CONV2D_FP32_INDIRECTION_IGEMM ||
+           kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_FP32_9P8C_NEONFMA ||
+           is_fused_conv_relu_kernel(kernel_id);
+}
+
+static const confinfer_model_image_value_desc_t *find_value_desc(
+    const ta_partition_image_view_t *view, confinfer_value_id_t value_id)
+{
+    uint32_t i = 0;
+
+    if (!view || !view->values || value_id == 0) {
+        return NULL;
+    }
+    for (i = 0; i < view->header->value_count; ++i) {
+        if (view->values[i].value_id == value_id) {
+            return &view->values[i];
+        }
+    }
+    return NULL;
+}
+
+static bool value_storage_is_valid(
+    const ta_partition_image_view_t *view,
+    const confinfer_model_image_value_desc_t *value)
+{
+    const confinfer_model_image_memory_region_t *value_region = NULL;
+
+    if (!view || !view->header || !value) {
+        return false;
+    }
+
+    if (value->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NATIVE &&
+        value->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NHWC) {
+        return false;
+    }
+
+    if (value->storage == CONFINFER_MODEL_IMAGE_VALUE_STORAGE_RUNTIME_DATA) {
+        value_region = find_memory_region(
+            view, CONFINFER_MODEL_IMAGE_REGION_VALUE);
+        return value_region &&
+               value_region->kind == CONFINFER_MODEL_IMAGE_REGION_VALUE &&
+               value_region->storage ==
+                   CONFINFER_MODEL_IMAGE_STORAGE_PARTITION_RUNTIME &&
+               (value_region->flags &
+                CONFINFER_MODEL_IMAGE_REGION_FLAG_ENABLED) &&
+               image_offset_is_aligned(value->data_offset) &&
+               value->data_offset >= value_region->offset &&
+               value->data_offset - value_region->offset <= value_region->size &&
+               value->byte_size <= value_region->size -
+                   (value->data_offset - value_region->offset);
+    }
+    if (value->storage == CONFINFER_MODEL_IMAGE_VALUE_STORAGE_ELIDED) {
+        return value->role == CONFINFER_MODEL_IMAGE_VALUE_INTERNAL &&
+               value->data_offset == CONFINFER_MODEL_IMAGE_INVALID_DATA_OFFSET;
+    }
+    return false;
+}
+
+static uint32_t kernel_id_for_layer_index(const ta_partition_image_view_t *view,
+                                          uint32_t layer_index)
+{
+    uint32_t i = 0;
+
+    if (!view || layer_index >= view->header->layer_count) {
+        return CONFINFER_MODEL_IMAGE_KERNEL_REFERENCE;
+    }
+    for (i = 0; i < view->header->execution_unit_count; ++i) {
+        const confinfer_model_image_execution_unit_t *unit = &view->execution_units[i];
+
+        if (layer_index >= unit->layer_begin &&
+            layer_index - unit->layer_begin < unit->layer_count &&
+            unit->kernel_config_id < view->header->kernel_config_count) {
+            return view->kernel_configs[unit->kernel_config_id].kernel_id;
+        }
+    }
+    return CONFINFER_MODEL_IMAGE_KERNEL_REFERENCE;
+}
+
+static bool is_nhwc_passthrough_kernel(uint32_t kernel_id)
+{
+    return kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON ||
+           kernel_id ==
+               CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NHWC_NEON_2X8;
+}
+
+static bool nhwc_conv_chain_value_is_valid(const ta_partition_image_view_t *view,
+                                           const confinfer_model_image_value_desc_t *value)
+{
+    uint32_t producer_index = UINT32_MAX;
+    uint32_t consumer_index = UINT32_MAX;
+    uint32_t consumer_count = 0;
+    uint32_t i = 0;
+
+    if (!view || !value || value->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NHWC ||
+        value->role != CONFINFER_MODEL_IMAGE_VALUE_INTERNAL ||
+        value->storage != CONFINFER_MODEL_IMAGE_VALUE_STORAGE_RUNTIME_DATA ||
+        value->dtype != CONFINFER_DTYPE_FP32 || value->ndim != 4U) {
+        return false;
+    }
+    for (i = 0; i < view->header->layer_count; ++i) {
+        const confinfer_model_image_layer_io_t *io = &view->layer_ios[i];
+        uint32_t j = 0;
+
+        if (view->layers[i].layer_id == value->producer_layer_id) {
+            if (io->output_ref_count != 1U ||
+                view->output_refs[io->output_ref_begin].value_id != value->value_id) {
+                return false;
+            }
+            producer_index = i;
+        }
+        for (j = 0; j < io->input_ref_count; ++j) {
+            if (view->input_refs[io->input_ref_begin + j].value_id == value->value_id) {
+                ++consumer_count;
+                consumer_index = i;
+            }
+        }
+    }
+    if (producer_index == UINT32_MAX || consumer_count != 1U ||
+        producer_index >= consumer_index) {
+        return false;
+    }
+    const uint32_t producer_kernel = kernel_id_for_layer_index(view, producer_index);
+    const uint32_t consumer_kernel = kernel_id_for_layer_index(view, consumer_index);
+    if (!is_packed_conv2d_kernel(producer_kernel) &&
+        !is_nhwc_passthrough_kernel(producer_kernel)) {
+        return false;
+    }
+    if (!is_packed_conv2d_kernel(consumer_kernel) &&
+        !is_nhwc_passthrough_kernel(consumer_kernel) &&
+        consumer_kernel != CONFINFER_MODEL_IMAGE_KERNEL_MAXPOOL2D_FP32_RANGE &&
+        consumer_kernel != CONFINFER_MODEL_IMAGE_KERNEL_AVGPOOL2D_FP32_RANGE &&
+        consumer_kernel != CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_FP32_9P4C &&
+        consumer_kernel != CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_FP32_9P4C) {
+        return false;
+    }
+    if (is_nhwc_passthrough_kernel(producer_kernel)) {
+        const confinfer_model_image_layer_io_t *producer_io =
+            &view->layer_ios[producer_index];
+        const confinfer_model_image_value_desc_t *producer_input =
+            producer_io->input_ref_count == 1U ? find_value_desc(
+                view, view->input_refs[producer_io->input_ref_begin].value_id) : NULL;
+        if (!producer_input || producer_input->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NHWC) {
+            return false;
+        }
+    }
+    if (is_nhwc_passthrough_kernel(consumer_kernel)) {
+        const confinfer_model_image_layer_io_t *consumer_io =
+            &view->layer_ios[consumer_index];
+        const confinfer_model_image_value_desc_t *consumer_output =
+            consumer_io->output_ref_count == 1U ? find_value_desc(
+                view, view->output_refs[consumer_io->output_ref_begin].value_id) : NULL;
+        if (!consumer_output || consumer_output->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NHWC) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool conv2d_output_extent(uint32_t input_extent, int32_t pad_before,
+                                 int32_t pad_after, uint32_t kernel_extent,
+                                 uint32_t stride, uint32_t dilation,
+                                 uint32_t *output_extent)
+{
+    int64_t padded_extent = 0;
+    int64_t effective_kernel = 0;
+    int64_t numerator = 0;
+    int64_t result = 0;
+
+    if (!output_extent || input_extent == 0 || pad_before < 0 || pad_after < 0 ||
+        kernel_extent == 0 || stride == 0 || dilation == 0) {
+        return false;
+    }
+
+    padded_extent = (int64_t)input_extent + pad_before + pad_after;
+    if ((uint64_t)(kernel_extent - 1U) >
+        ((uint64_t)INT64_MAX - 1U) / dilation) {
+        return false;
+    }
+    effective_kernel = (int64_t)(kernel_extent - 1U) * dilation + 1;
+    numerator = padded_extent - effective_kernel;
+    if (numerator < 0) {
+        return false;
+    }
+    result = numerator / stride + 1;
+    if (result <= 0 || result > UINT32_MAX) {
+        return false;
+    }
+
+    *output_extent = (uint32_t)result;
+    return true;
+}
+
+static bool nchw_fp32_value_size_is_valid(
+    const confinfer_model_image_value_desc_t *value)
+{
+    uint64_t element_count = 1;
+    uint32_t dimension = 0;
+
+    if (!value || value->dtype != CONFINFER_DTYPE_FP32 || value->ndim != 4U) {
+        return false;
+    }
+    for (dimension = 0; dimension < value->ndim; ++dimension) {
+        if (value->dims[dimension] == 0 ||
+            element_count > UINT32_MAX / value->dims[dimension]) {
+            return false;
+        }
+        element_count *= value->dims[dimension];
+    }
+    return element_count == value->elem_count &&
+           element_count * sizeof(float) == value->byte_size;
+}
+
+/* TEE 重新推导 Conv 几何形状，不接受 REE 提供的 output H/W。 */
+static bool conv2d_layer_geometry_is_valid(
+    const ta_partition_image_view_t *view, uint32_t layer_index)
+{
+    const confinfer_model_image_layer_desc_t *layer = NULL;
+    const confinfer_model_image_layer_io_t *io = NULL;
+    const confinfer_model_image_conv_attr_t *attr = NULL;
+    const confinfer_model_image_value_desc_t *input = NULL;
+    const confinfer_model_image_value_desc_t *output = NULL;
+    int32_t pad_top = 0;
+    int32_t pad_bottom = 0;
+    int32_t pad_left = 0;
+    int32_t pad_right = 0;
+    uint32_t expected_height = 0;
+    uint32_t expected_width = 0;
+
+    if (!view || !view->header || !view->layers || !view->layer_ios ||
+        !view->attr_blob || layer_index >= view->header->layer_count) {
+        return false;
+    }
+
+    layer = &view->layers[layer_index];
+    if (layer->layer_type != CONFINFER_LAYER_CONV2D) {
+        return true;
+    }
+    io = &view->layer_ios[layer_index];
+    if (layer->attr_size != sizeof(*attr) ||
+        layer->attr_off > view->header->attr_blob_size ||
+        layer->attr_size > view->header->attr_blob_size - layer->attr_off ||
+        io->layer_id != layer->layer_id || io->input_ref_count != 1U ||
+        io->output_ref_count != 1U ||
+        io->input_ref_begin >= view->header->input_ref_count ||
+        io->output_ref_begin >= view->header->output_ref_count) {
+        return false;
+    }
+
+    attr = (const confinfer_model_image_conv_attr_t *)(view->attr_blob + layer->attr_off);
+    input = find_value_desc(view, view->input_refs[io->input_ref_begin].value_id);
+    output = find_value_desc(view, view->output_refs[io->output_ref_begin].value_id);
+    if (!input || !output || !nchw_fp32_value_size_is_valid(input) ||
+        !nchw_fp32_value_size_is_valid(output) || attr->spatial_dim != 2U ||
+        attr->in_channels == 0 || attr->out_channels == 0 || attr->groups == 0 ||
+        attr->has_bias > 1U ||
+        (attr->padding_count != 2U && attr->padding_count != 4U) ||
+        attr->kernel_size[0] == 0 || attr->kernel_size[1] == 0 ||
+        attr->stride[0] == 0 || attr->stride[1] == 0 ||
+        attr->dilation[0] == 0 || attr->dilation[1] == 0 ||
+        input->dims[0] == 0 || input->dims[1] == 0 || input->dims[2] == 0 ||
+        input->dims[3] == 0 || output->dims[0] != input->dims[0] ||
+        output->dims[1] != attr->out_channels || input->dims[1] != attr->in_channels ||
+        input->dims[1] % attr->groups != 0 || output->dims[1] % attr->groups != 0) {
+        return false;
+    }
+
+    pad_top = attr->padding[0];
+    pad_bottom = attr->padding_count == 2U ? attr->padding[0] : attr->padding[1];
+    pad_left = attr->padding_count == 2U ? attr->padding[1] : attr->padding[2];
+    pad_right = attr->padding_count == 2U ? attr->padding[1] : attr->padding[3];
+    if (!conv2d_output_extent(input->dims[2], pad_top, pad_bottom,
+                              attr->kernel_size[0], attr->stride[0],
+                              attr->dilation[0], &expected_height) ||
+        !conv2d_output_extent(input->dims[3], pad_left, pad_right,
+                              attr->kernel_size[1], attr->stride[1],
+                              attr->dilation[1], &expected_width) ||
+        output->dims[2] != expected_height || output->dims[3] != expected_width) {
+        return false;
+    }
+
+    return true;
+}
+
+static bool kernel_config_shape_is_valid(
+    const confinfer_model_image_kernel_config_t *config)
+{
+    if (!config || config->flags != 0 || config->mc != 0 || config->kc != 0) {
+        return false;
+    }
+
+    switch (config->kernel_id) {
+    case CONFINFER_MODEL_IMAGE_KERNEL_REFERENCE:
+        return config->isa_flags == CONFINFER_MODEL_IMAGE_KERNEL_ISA_NONE &&
+               config->mr == 0 && config->nr == 0 && config->nc == 0;
+    case CONFINFER_MODEL_IMAGE_KERNEL_LINEAR_FP32_PACKED_NEON_4X8:
+    case CONFINFER_MODEL_IMAGE_KERNEL_LINEAR_RELU_FP32_PACKED_NEON_4X8:
+    case CONFINFER_MODEL_IMAGE_KERNEL_CONV2D_FP32_INDIRECTION_IGEMM:
+    case CONFINFER_MODEL_IMAGE_KERNEL_CONV2D_RELU_FP32_INDIRECTION_IGEMM:
+    case CONFINFER_MODEL_IMAGE_KERNEL_MATMUL_FP32_PACKED_NEON_4X8:
+        return config->isa_flags ==
+                   CONFINFER_MODEL_IMAGE_KERNEL_ISA_AARCH64_NEON_FMA &&
+               config->mr == 4 && config->nr == 8 &&
+               config->nc != 0;
+    case CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_FP32_9P8C_NEONFMA:
+    case CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_RELU_FP32_9P8C_NEONFMA:
+        return config->isa_flags == CONFINFER_MODEL_IMAGE_KERNEL_ISA_AARCH64_NEON_FMA &&
+               config->mr == 4U && config->nr == 8U && config->nc != 0U;
+    case CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA:
+        return config->isa_flags == CONFINFER_MODEL_IMAGE_KERNEL_ISA_AARCH64_NEON_FMA &&
+               config->mr == 1U && config->nr == 16U && config->nc == 1U;
+    case CONFINFER_MODEL_IMAGE_KERNEL_LAYERNORM_FP32_NEON_U16:
+    case CONFINFER_MODEL_IMAGE_KERNEL_GROUPNORM_FP32_NEON_U16:
+        return config->isa_flags == CONFINFER_MODEL_IMAGE_KERNEL_ISA_AARCH64_NEON_FMA &&
+               config->mr == 1U && config->nr == 16U && config->nc == 1U;
+    case CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NHWC_NEON_2X8:
+        return config->isa_flags == CONFINFER_MODEL_IMAGE_KERNEL_ISA_AARCH64_NEON_FMA &&
+               config->mr == 2U && config->nr == 8U && config->nc != 0U;
+    case CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON:
+    case CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16:
+    case CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON:
+    case CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8:
+    case CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8:
+    case CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8:
+        return config->isa_flags ==
+                   CONFINFER_MODEL_IMAGE_KERNEL_ISA_AARCH64_NEON_FMA &&
+               config->mr == 1U &&
+               config->nr ==
+                   (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 ?
+                        16U :
+                    (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8 ||
+                     config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8 ||
+                     config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8) ?
+                        8U : 4U) &&
+               config->nc != 0U && config->mc == 0U && config->kc == 0U;
+    case CONFINFER_MODEL_IMAGE_KERNEL_MAXPOOL2D_FP32_RANGE:
+    case CONFINFER_MODEL_IMAGE_KERNEL_AVGPOOL2D_FP32_RANGE:
+    case CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_FP32_9P4C:
+    case CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_FP32_9P4C:
+        return config->isa_flags == CONFINFER_MODEL_IMAGE_KERNEL_ISA_AARCH64_NEON_FMA &&
+               config->mr == 1U && config->nr == 4U && config->nc != 0U &&
+               config->mc == 0U && config->kc == 0U;
+    case CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC:
+    case CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW:
+        return config->isa_flags == CONFINFER_MODEL_IMAGE_KERNEL_ISA_NONE &&
+               config->mr == 1U && config->nr == 1U && config->nc == 1U &&
+               config->mc == 0U && config->kc == 0U;
+    default:
+        return false;
+    }
+}
+
+/*
+ * XNNPACK 先按 NR 的倍数选择 NC，最后以 min(NC, N) 截断，因此只有
+ * “覆盖整个 N domain 的唯一 compute range”可以得到非 NR 倍数的 NC。这里必须
+ * 结合可信 layer attr 验证，不能仅凭 kernel config 自身判断该尾块是否合法。
+ */
+static bool kernel_config_nc_is_valid(
+    const confinfer_model_image_kernel_config_t *config, uint32_t n)
+{
+    return config && config->nr && n && config->nc <= n &&
+           (config->nc == n || config->nc % config->nr == 0U);
+}
+
+static bool fused_relu_refs_match(
+    const ta_partition_image_view_t *view,
+    const confinfer_model_image_execution_unit_t *unit,
+    uint32_t producer_layer_type)
+{
+    const confinfer_model_image_layer_io_t *linear_io = NULL;
+    const confinfer_model_image_layer_io_t *relu_io = NULL;
+    const confinfer_model_image_value_desc_t *intermediate = NULL;
+    confinfer_value_id_t intermediate_value_id = 0;
+    uint32_t i = 0;
+
+    if (!view || !unit || unit->layer_count != 2 ||
+        unit->layer_begin + unit->layer_count > view->header->layer_count) {
+        return false;
+    }
+    if (view->layers[unit->layer_begin].layer_type != producer_layer_type ||
+        view->layers[unit->layer_begin + 1].layer_type != CONFINFER_LAYER_RELU) {
+        return false;
+    }
+    linear_io = &view->layer_ios[unit->layer_begin];
+    relu_io = &view->layer_ios[unit->layer_begin + 1];
+    if (linear_io->input_ref_count != 1 || linear_io->output_ref_count != 1 ||
+        relu_io->input_ref_count != 1 || relu_io->output_ref_count != 1 ||
+        unit->input_ref_count != linear_io->input_ref_count ||
+        unit->output_ref_count != relu_io->output_ref_count ||
+        view->output_refs[linear_io->output_ref_begin].value_id !=
+            view->input_refs[relu_io->input_ref_begin].value_id) {
+        return false;
+    }
+    intermediate_value_id = view->output_refs[linear_io->output_ref_begin].value_id;
+    intermediate = find_value_desc(view, intermediate_value_id);
+    if (!intermediate ||
+        intermediate->storage != CONFINFER_MODEL_IMAGE_VALUE_STORAGE_ELIDED ||
+        intermediate->role != CONFINFER_MODEL_IMAGE_VALUE_INTERNAL ||
+        intermediate->data_offset != CONFINFER_MODEL_IMAGE_INVALID_DATA_OFFSET) {
+        return false;
+    }
+    for (i = 0; i < unit->input_ref_count; ++i) {
+        if (view->execution_unit_input_refs[unit->input_ref_begin + i].value_id !=
+            view->input_refs[linear_io->input_ref_begin + i].value_id) {
+            return false;
+        }
+    }
+    for (i = 0; i < unit->output_ref_count; ++i) {
+        if (view->execution_unit_output_refs[unit->output_ref_begin + i].value_id !=
+            view->output_refs[relu_io->output_ref_begin + i].value_id) {
+            return false;
+        }
+    }
+    /*
+     * ELIDED value 不存在可供普通 layer 读取的 data.ptr.
+     * 所以它只能由 fused Linear 写出 并立刻作为 fused ReLU 的输入.
+     */
+    for (i = 0; i < view->header->layer_count; ++i) {
+        const confinfer_model_image_layer_io_t *layer_io = &view->layer_ios[i];
+        uint32_t ref_index = 0;
+
+        for (ref_index = 0; ref_index < layer_io->input_ref_count; ++ref_index) {
+            if (view->input_refs[layer_io->input_ref_begin + ref_index].value_id ==
+                intermediate_value_id &&
+                (i != unit->layer_begin + 1U || ref_index != 0U)) {
+                return false;
+            }
+        }
+        for (ref_index = 0; ref_index < layer_io->output_ref_count; ++ref_index) {
+            if (view->output_refs[layer_io->output_ref_begin + ref_index].value_id ==
+                intermediate_value_id &&
+                (i != unit->layer_begin || ref_index != 0U)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+
+static bool batchnorm_unit_has_valid_prepare_pack(
+    const ta_partition_image_view_t *view,
+    const confinfer_model_image_execution_unit_t *unit)
+{
+    const confinfer_model_image_layer_desc_t *layer = NULL;
+    const confinfer_model_image_batchnorm_attr_t *attr = NULL;
+    uint64_t source_bytes = 0U;
+    uint64_t packed_bytes = 0U;
+
+    if (!view || !unit || unit->layer_count != 1U ||
+        unit->layer_begin >= view->header->layer_count) return false;
+    layer = &view->layers[unit->layer_begin];
+    if (layer->layer_type != CONFINFER_LAYER_BATCHNORM2D ||
+        layer->attr_size != sizeof(*attr) ||
+        layer->attr_off > view->header->attr_blob_size ||
+        layer->attr_size > view->header->attr_blob_size - layer->attr_off) return false;
+    attr = (const confinfer_model_image_batchnorm_attr_t *)(
+        view->attr_blob + layer->attr_off);
+    if (!attr->num_features || !attr->affine || !attr->track_running_stats)
+        return false;
+    source_bytes = (uint64_t)attr->num_features * sizeof(float);
+    packed_bytes = (((uint64_t)attr->num_features + 7U) / 8U) * 8U *
+        2U * sizeof(float);
+    if (source_bytes > UINT32_MAX || packed_bytes > UINT32_MAX) return false;
+    for (uint32_t i = 0U; i < view->header->transform_count; ++i) {
+        const confinfer_model_image_transform_t *transform = &view->transforms[i];
+        if (transform->consumer_execution_unit_id == unit->unit_id &&
+            transform->kind == CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_PARAMETER &&
+            transform->phase == CONFINFER_MODEL_IMAGE_TRANSFORM_PREPARE &&
+            transform->kernel_config_id == unit->kernel_config_id &&
+            transform->source_region_id == CONFINFER_MODEL_IMAGE_REGION_RAW_PARAMETER &&
+            transform->destination_region_id == CONFINFER_MODEL_IMAGE_REGION_RAW_PARAMETER &&
+            transform->source_offset == transform->destination_offset &&
+            transform->source_size == source_bytes &&
+            transform->byte_size == packed_bytes) return true;
+    }
+    return false;
+}
+
+static TEE_Result validate_compute_plan(
+    const ta_partition_image_view_t *view,
+    const confinfer_model_image_header_t *model_header)
+{
+    uint32_t previous_unit = 0;
+    uint32_t failure_reason = 0;
+    uint8_t *unit_seen = NULL;
+    TEE_Result result = TEE_ERROR_BAD_PARAMETERS;
+
+    if (!view || !view->header || !model_header ||
+        !view->header->execution_unit_count || !view->header->compute_count ||
+        view->header->compute_count > CONFINFER_MODEL_IMAGE_MAX_COMPUTES ||
+        !view->execution_units || !view->computes || !view->kernel_configs ||
+        !view->header->kernel_config_count) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    unit_seen = TEE_Malloc(view->header->execution_unit_count, TEE_MALLOC_FILL_ZERO);
+    if (!unit_seen) {
+        return TEE_ERROR_OUT_OF_MEMORY;
+    }
+    for (uint32_t i = 0; i < view->header->execution_unit_count; ++i) {
+        const confinfer_model_image_execution_unit_t *unit =
+            &view->execution_units[i];
+        const confinfer_model_image_kernel_config_t *config = NULL;
+        const confinfer_model_image_layer_io_t *first_io = NULL;
+        const confinfer_model_image_layer_io_t *last_io = NULL;
+
+        if (unit->unit_id != i || unit->kernel_config_id >=
+                view->header->kernel_config_count || !unit->layer_count ||
+            unit->layer_begin >= view->header->layer_count ||
+            unit->layer_count > view->header->layer_count - unit->layer_begin) {
+            failure_reason = 1;
+            goto out;
+        }
+        config = &view->kernel_configs[unit->kernel_config_id];
+        first_io = &view->layer_ios[unit->layer_begin];
+        last_io = &view->layer_ios[unit->layer_begin + unit->layer_count - 1U];
+        if (!kernel_config_shape_is_valid(config) ||
+            unit->input_ref_count != first_io->input_ref_count ||
+            unit->output_ref_count != last_io->output_ref_count ||
+            !reference_value_ref_slice_matches(
+                &view->execution_unit_input_refs[unit->input_ref_begin],
+                &view->input_refs[first_io->input_ref_begin],
+                unit->input_ref_count) ||
+            !reference_value_ref_slice_matches(
+                &view->execution_unit_output_refs[unit->output_ref_begin],
+                &view->output_refs[last_io->output_ref_begin],
+                unit->output_ref_count) ||
+            (is_fused_linear_relu_kernel(config->kernel_id) &&
+             !fused_relu_refs_match(view, unit, CONFINFER_LAYER_LINEAR)) ||
+            (is_fused_conv_relu_kernel(config->kernel_id) &&
+             !fused_relu_refs_match(view, unit, CONFINFER_LAYER_CONV2D))) {
+            failure_reason = 3;
+            goto out;
+        }
+        if ((config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON ||
+             config->kernel_id ==
+                 CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NHWC_NEON_2X8) &&
+            !batchnorm_unit_has_valid_prepare_pack(view, unit)) {
+            failure_reason = 18;
+            goto out;
+        }
+    }
+    for (uint32_t i = 0; i < view->header->layer_count; ++i) {
+        if (!conv2d_layer_geometry_is_valid(view, i)) {
+            failure_reason = 4;
+            goto out;
+        }
+    }
+    for (uint32_t i = 0; i < view->header->value_count; ++i) {
+        const confinfer_model_image_value_desc_t *value = &view->values[i];
+
+        if (value->layout == CONFINFER_MODEL_IMAGE_LAYOUT_NHWC &&
+            value->role == CONFINFER_MODEL_IMAGE_VALUE_INTERNAL &&
+            !nhwc_conv_chain_value_is_valid(view, value)) {
+            failure_reason = 5;
+            goto out;
+        }
+    }
+    for (uint32_t i = 0; i < view->header->compute_count; ++i) {
+        const confinfer_model_image_compute_t *compute = &view->computes[i];
+        const confinfer_model_image_execution_unit_t *unit = NULL;
+        const confinfer_model_image_kernel_config_t *config = NULL;
+
+        if (compute->compute_id != i || compute->flags || compute->reserved0 ||
+            compute->execution_unit_id >= view->header->execution_unit_count ||
+            (i && compute->execution_unit_id < previous_unit)) {
+            failure_reason = 2;
+            goto out;
+        }
+        previous_unit = compute->execution_unit_id;
+        unit_seen[compute->execution_unit_id] = 1U;
+        unit = &view->execution_units[compute->execution_unit_id];
+        config = &view->kernel_configs[unit->kernel_config_id];
+
+        switch (compute->type) {
+        case CONFINFER_MODEL_IMAGE_COMPUTE_REFERENCE:
+            if (config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_REFERENCE ||
+                compute->transform_id != CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID ||
+                compute->range[0] != 1U || compute->tile[0] != 1U ||
+                compute->range[1] || compute->range[2] || compute->range[3] ||
+                compute->tile[1]) {
+                failure_reason = 10;
+                goto out;
+            }
+            break;
+        case CONFINFER_MODEL_IMAGE_COMPUTE_LINEAR_2D:
+            if ((!is_packed_linear_kernel(config->kernel_id) &&
+                 !is_fused_linear_relu_kernel(config->kernel_id)) ||
+                compute->transform_id != CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID ||
+                !compute->range[0] || !compute->range[1] ||
+                compute->range[2] || compute->range[3] ||
+                !kernel_config_nc_is_valid(config, compute->range[0]) ||
+                compute->tile[0] != (config->nc ? config->nc : config->nr) ||
+                compute->tile[1] != config->mr) {
+                failure_reason = 11;
+                goto out;
+            }
+            break;
+        case CONFINFER_MODEL_IMAGE_COMPUTE_NCHW_TO_NHWC_1D:
+        case CONFINFER_MODEL_IMAGE_COMPUTE_INDIRECTION_1D:
+            if ((!is_packed_conv2d_kernel(config->kernel_id) &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_MAXPOOL2D_FP32_RANGE &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_AVGPOOL2D_FP32_RANGE &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_FP32_9P4C &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_FP32_9P4C) ||
+                compute->transform_id >= view->header->transform_count ||
+                !compute->range[0] || !compute->tile[0] ||
+                compute->range[1] || compute->range[2] || compute->range[3] ||
+                compute->tile[1] ||
+                view->transforms[compute->transform_id].consumer_execution_unit_id !=
+                    unit->unit_id ||
+                view->transforms[compute->transform_id].phase !=
+                    CONFINFER_MODEL_IMAGE_TRANSFORM_EXECUTE) {
+                failure_reason = 12;
+                goto out;
+            }
+            break;
+        case CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_PACK_1D:
+            if (config->kernel_id !=
+                    CONFINFER_MODEL_IMAGE_KERNEL_MATMUL_FP32_PACKED_NEON_4X8 ||
+                compute->transform_id >= view->header->transform_count ||
+                !compute->range[0] || !compute->range[1] || !compute->range[2] ||
+                compute->range[3] || compute->tile[0] != 1U || compute->tile[1] ||
+                view->transforms[compute->transform_id].kind !=
+                    CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_MATMUL_RHS ||
+                view->transforms[compute->transform_id].consumer_execution_unit_id !=
+                    unit->unit_id) {
+                failure_reason = 16;
+                goto out;
+            }
+            break;
+        case CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_3D:
+            if (config->kernel_id !=
+                    CONFINFER_MODEL_IMAGE_KERNEL_MATMUL_FP32_PACKED_NEON_4X8 ||
+                compute->transform_id != CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID ||
+                !compute->range[0] || !compute->range[1] || !compute->range[2] ||
+                compute->range[3] ||
+                !kernel_config_nc_is_valid(config, compute->range[1]) ||
+                compute->tile[0] != (config->nc ? config->nc : config->nr) ||
+                compute->tile[1] != config->mr) {
+                failure_reason = 17;
+                goto out;
+            }
+            break;
+        case CONFINFER_MODEL_IMAGE_COMPUTE_CONV_4D:
+            if (!is_packed_conv2d_kernel(config->kernel_id) ||
+                compute->transform_id != CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID ||
+                !compute->range[0] || !compute->range[1] ||
+                !compute->range[2] || !compute->range[3] ||
+                !kernel_config_nc_is_valid(config, compute->range[2]) ||
+                compute->tile[0] != (config->nc ? config->nc : config->nr) ||
+                compute->tile[1] != config->mr) {
+                failure_reason = 13;
+                goto out;
+            }
+            break;
+        case CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D:
+            if ((config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON &&
+                 config->kernel_id !=
+                     CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NHWC_NEON_2X8 &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_MAXPOOL2D_FP32_RANGE &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_AVGPOOL2D_FP32_RANGE &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_FP32_9P4C &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_FP32_9P4C &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8 &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8 &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8 &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_LAYERNORM_FP32_NEON_U16 &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_GROUPNORM_FP32_NEON_U16 &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW) ||
+                unit->layer_count != 1U ||
+                compute->transform_id != CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID ||
+                !compute->range[0] || !compute->tile[0] ||
+                compute->tile[0] != config->nc ||
+                ((config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA ||
+                  config->kernel_id ==
+                      CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NHWC_NEON_2X8 ||
+                  config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_LAYERNORM_FP32_NEON_U16 ||
+                  config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_GROUPNORM_FP32_NEON_U16) ?
+                     !compute->range[1] : compute->range[1]) ||
+                compute->range[2] || compute->range[3] ||
+                compute->tile[1]) {
+                failure_reason = 15;
+                goto out;
+            }
+            if ((config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_RELU) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_SIGMOID) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_SOFTMAX) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_BATCHNORM2D) ||
+                (config->kernel_id ==
+                     CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NHWC_NEON_2X8 &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_BATCHNORM2D) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MAXPOOL2D_FP32_RANGE &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_MAXPOOL2D) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_AVGPOOL2D_FP32_RANGE &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_AVGPOOL2D) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_FP32_9P4C &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_ADAPTIVEMAXPOOL2D) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_FP32_9P4C &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_ADAPTIVEAVGPOOL2D) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8 &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_ADD) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8 &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_MUL) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8 &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_BIASADD) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_LAYERNORM_FP32_NEON_U16 &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_LAYERNORM) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_GROUPNORM_FP32_NEON_U16 &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_GROUPNORM) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_CONCAT) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_FLATTEN &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_DROPOUT)) {
+                failure_reason = 16;
+                goto out;
+            }
+            if (config->kernel_id ==
+                    CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NHWC_NEON_2X8) {
+                const confinfer_model_image_layer_io_t *bn_io =
+                    &view->layer_ios[unit->layer_begin];
+                const confinfer_model_image_value_desc_t *input = NULL;
+                const confinfer_model_image_value_desc_t *output = NULL;
+                if (bn_io->input_ref_count != 1U || bn_io->output_ref_count != 1U) {
+                    failure_reason = 16;
+                    goto out;
+                }
+                input = find_value_desc(
+                    view, view->input_refs[bn_io->input_ref_begin].value_id);
+                output = find_value_desc(
+                    view, view->output_refs[bn_io->output_ref_begin].value_id);
+                if (!input || !output || input->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NHWC ||
+                    output->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NHWC ||
+                    input->ndim != 4U || output->ndim != 4U ||
+                    input->elem_count != output->elem_count ||
+                    input->dims[1] == 0U ||
+                    input->elem_count % input->dims[1] != 0U ||
+                    compute->range[0] != input->elem_count / input->dims[1] ||
+                    compute->range[1] != input->dims[1]) {
+                    failure_reason = 16;
+                    goto out;
+                }
+            }
+            if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW) {
+                const confinfer_model_image_layer_io_t *alias_io =
+                    &view->layer_ios[unit->layer_begin];
+                const confinfer_model_image_value_desc_t *input = NULL;
+                const confinfer_model_image_value_desc_t *output = NULL;
+                if (alias_io->input_ref_count != 1U || alias_io->output_ref_count != 1U) {
+                    failure_reason = 16;
+                    goto out;
+                }
+                input = find_value_desc(
+                    view, view->input_refs[alias_io->input_ref_begin].value_id);
+                output = find_value_desc(
+                    view, view->output_refs[alias_io->output_ref_begin].value_id);
+                if (!input || !output ||
+                    input->storage != CONFINFER_MODEL_IMAGE_VALUE_STORAGE_RUNTIME_DATA ||
+                    output->storage != CONFINFER_MODEL_IMAGE_VALUE_STORAGE_RUNTIME_DATA ||
+                    input->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NATIVE ||
+                    output->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NATIVE ||
+                    input->dtype != output->dtype || input->kind != output->kind ||
+                    input->elem_count != output->elem_count ||
+                    input->byte_size != output->byte_size ||
+                    input->data_offset != output->data_offset ||
+                    compute->range[0] != 1U) {
+                    failure_reason = 16;
+                    goto out;
+                }
+            }
+            break;
+        default:
+            failure_reason = 14;
+            goto out;
+        }
+    }
+    for (uint32_t i = 0; i < view->header->execution_unit_count; ++i) {
+        if (!unit_seen[i]) {
+            failure_reason = 20;
+            goto out;
+        }
+    }
+    for (uint32_t i = 0; i < view->header->memory_region_count; ++i) {
+        const confinfer_model_image_memory_region_t *region =
+            &view->memory_regions[i];
+        if (region->flags != CONFINFER_MODEL_IMAGE_REGION_FLAG_ENABLED ||
+            region->storage == CONFINFER_MODEL_IMAGE_STORAGE_PARTITION_RUNTIME) {
+            if (region->storage != CONFINFER_MODEL_IMAGE_STORAGE_PARTITION_RUNTIME ||
+                region->offset > view->runtime_size ||
+                region->size > view->runtime_size - region->offset) {
+                failure_reason = 21;
+                goto out;
+            }
+        }
+    }
+    result = TEE_SUCCESS;
+out:
+    if (result != TEE_SUCCESS && failure_reason) {
+        EMSG("compute plan rejected: reason=%u", failure_reason);
+    }
+    TEE_Free(unit_seen);
+    return result;
 }
 
 TEE_Result ta_model_open_partition_image(const ta_model_t *model,
@@ -459,6 +1547,14 @@ TEE_Result ta_model_open_partition_image(const ta_model_t *model,
     uint32_t input_ref_span = 0;
     uint32_t output_ref_span = 0;
     uint32_t param_ref_span = 0;
+    uint32_t execution_unit_span = 0;
+    uint32_t execution_unit_input_ref_span = 0;
+    uint32_t execution_unit_output_ref_span = 0;
+    uint32_t memory_region_span = 0;
+    uint32_t transform_span = 0;
+    uint32_t compute_span = 0;
+    uint32_t kernel_config_span = 0;
+    uint32_t static_cursor = 0;
 
     if (!view) {
         return TEE_ERROR_BAD_PARAMETERS;
@@ -470,44 +1566,172 @@ TEE_Result ta_model_open_partition_image(const ta_model_t *model,
         return TEE_ERROR_ITEM_NOT_FOUND;
     }
 
-    base = ta_model_partition_image_data(model, entry);
-    if (!base || entry->image_size < sizeof(*hdr)) {
+    base = ta_model_partition_static_data(model, entry);
+    if (!base || entry->static_size < sizeof(*hdr) ||
+        !image_pointer_is_aligned(base)) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
     hdr = (const confinfer_partition_image_header_t *)base;
     if (hdr->magic != CONFINFER_PARTITION_IMAGE_MAGIC ||
         hdr->partition_id != partition_id ||
-        hdr->total_size != entry->image_size) {
+        hdr->static_size != entry->static_size ||
+        hdr->runtime_data_size != entry->runtime_size) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
-    layer_desc_span = hdr->layer_count * sizeof(confinfer_model_image_layer_desc_t);
-    value_desc_span = hdr->value_count * sizeof(confinfer_model_image_value_desc_t);
-    layer_io_span = hdr->layer_count * sizeof(confinfer_model_image_layer_io_t);
-    input_ref_span = hdr->input_ref_count * sizeof(confinfer_model_image_value_ref_t);
-    output_ref_span = hdr->output_ref_count * sizeof(confinfer_model_image_value_ref_t);
-    if (hdr->input_count + hdr->output_count + hdr->internal_count != hdr->value_count) {
+    if (!image_mul_u32(hdr->layer_count,
+                       sizeof(confinfer_model_image_layer_desc_t),
+                       &layer_desc_span) ||
+        !image_mul_u32(hdr->value_count,
+                       sizeof(confinfer_model_image_value_desc_t),
+                       &value_desc_span) ||
+        !image_mul_u32(hdr->layer_count,
+                       sizeof(confinfer_model_image_layer_io_t),
+                       &layer_io_span) ||
+        !image_mul_u32(hdr->input_ref_count,
+                       sizeof(confinfer_model_image_value_ref_t),
+                       &input_ref_span) ||
+        !image_mul_u32(hdr->output_ref_count,
+                       sizeof(confinfer_model_image_value_ref_t),
+                       &output_ref_span) ||
+        !image_mul_u32(hdr->param_ref_count,
+                       sizeof(confinfer_model_image_param_ref_t),
+                       &param_ref_span) ||
+        !image_mul_u32(hdr->execution_unit_count,
+                       sizeof(confinfer_model_image_execution_unit_t),
+                       &execution_unit_span) ||
+        !image_mul_u32(hdr->execution_unit_input_ref_count,
+                       sizeof(confinfer_model_image_value_ref_t),
+                       &execution_unit_input_ref_span) ||
+        !image_mul_u32(hdr->execution_unit_output_ref_count,
+                       sizeof(confinfer_model_image_value_ref_t),
+                       &execution_unit_output_ref_span) ||
+        !image_mul_u32(hdr->memory_region_count,
+                       sizeof(confinfer_model_image_memory_region_t),
+                       &memory_region_span) ||
+        !image_mul_u32(hdr->transform_count,
+                       sizeof(confinfer_model_image_transform_t),
+                       &transform_span) ||
+        !image_mul_u32(hdr->compute_count,
+                       sizeof(confinfer_model_image_compute_t),
+                       &compute_span) ||
+        !image_mul_u32(hdr->kernel_config_count,
+                       sizeof(confinfer_model_image_kernel_config_t),
+                       &kernel_config_span) ||
+        hdr->input_count > UINT32_MAX - hdr->output_count ||
+        hdr->input_count + hdr->output_count >
+            UINT32_MAX - hdr->internal_count ||
+        hdr->input_count + hdr->output_count + hdr->internal_count !=
+            hdr->value_count) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
-    if (hdr->param_ref_off > hdr->total_size ||
-        hdr->attr_blob_off > hdr->total_size ||
+    if (hdr->param_ref_off > hdr->static_size ||
+        hdr->attr_blob_off > hdr->static_size ||
         hdr->attr_blob_off < hdr->param_ref_off ||
-        hdr->attr_blob_size > hdr->total_size - hdr->attr_blob_off ||
-        hdr->runtime_data_off < hdr->attr_blob_off + hdr->attr_blob_size ||
-        hdr->runtime_data_off > hdr->total_size ||
-        hdr->runtime_data_size > hdr->total_size - hdr->runtime_data_off ||
-        !image_range_ok(hdr->total_size, hdr->layer_desc_off, layer_desc_span) ||
-        !image_range_ok(hdr->total_size, hdr->value_desc_off, value_desc_span) ||
-        !image_range_ok(hdr->total_size, hdr->layer_io_off, layer_io_span) ||
-        !image_range_ok(hdr->total_size, hdr->input_ref_off, input_ref_span) ||
-        !image_range_ok(hdr->total_size, hdr->output_ref_off, output_ref_span)) {
+        hdr->attr_blob_size > hdr->static_size - hdr->attr_blob_off ||
+        !image_range_ok(hdr->static_size, hdr->layer_desc_off, layer_desc_span) ||
+        !image_range_ok(hdr->static_size, hdr->value_desc_off, value_desc_span) ||
+        !image_range_ok(hdr->static_size, hdr->layer_io_off, layer_io_span) ||
+        !image_range_ok(hdr->static_size, hdr->input_ref_off, input_ref_span) ||
+        !image_range_ok(hdr->static_size, hdr->output_ref_off, output_ref_span) ||
+        !image_range_ok(hdr->static_size, hdr->execution_unit_off, execution_unit_span) ||
+        !image_range_ok(hdr->static_size, hdr->execution_unit_input_ref_off,
+                        execution_unit_input_ref_span) ||
+        !image_range_ok(hdr->static_size, hdr->execution_unit_output_ref_off,
+                        execution_unit_output_ref_span) ||
+        !image_range_ok(hdr->static_size, hdr->memory_region_off, memory_region_span) ||
+        !image_range_ok(hdr->static_size, hdr->transform_off, transform_span) ||
+        !image_range_ok(hdr->static_size, hdr->compute_off, compute_span) ||
+        !image_range_ok(hdr->static_size, hdr->kernel_config_off, kernel_config_span) ||
+        !image_offset_is_aligned(hdr->layer_desc_off) ||
+        !image_offset_is_aligned(hdr->value_desc_off) ||
+        !image_offset_is_aligned(hdr->layer_io_off) ||
+        !image_offset_is_aligned(hdr->input_ref_off) ||
+        !image_offset_is_aligned(hdr->output_ref_off) ||
+        !image_offset_is_aligned(hdr->param_ref_off) ||
+        !image_offset_is_aligned(hdr->execution_unit_off) ||
+        !image_offset_is_aligned(hdr->execution_unit_input_ref_off) ||
+        !image_offset_is_aligned(hdr->execution_unit_output_ref_off) ||
+        !image_offset_is_aligned(hdr->memory_region_off) ||
+        !image_offset_is_aligned(hdr->transform_off) ||
+        !image_offset_is_aligned(hdr->compute_off) ||
+        !image_offset_is_aligned(hdr->kernel_config_off) ||
+        !image_offset_is_aligned(hdr->attr_blob_off)) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
-    param_ref_span = hdr->param_ref_count * sizeof(confinfer_model_image_param_ref_t);
-    if (!image_range_ok(hdr->total_size, hdr->param_ref_off, param_ref_span) ||
-        hdr->param_ref_off + param_ref_span != hdr->attr_blob_off) {
+    if (!image_range_ok(hdr->static_size, hdr->param_ref_off, param_ref_span) ||
+        hdr->layer_desc_off < sizeof(*hdr) ||
+        hdr->layer_desc_off > hdr->value_desc_off ||
+        layer_desc_span > hdr->value_desc_off - hdr->layer_desc_off ||
+        hdr->value_desc_off > hdr->layer_io_off ||
+        value_desc_span > hdr->layer_io_off - hdr->value_desc_off ||
+        hdr->layer_io_off > hdr->input_ref_off ||
+        layer_io_span > hdr->input_ref_off - hdr->layer_io_off ||
+        hdr->input_ref_off > hdr->output_ref_off ||
+        input_ref_span > hdr->output_ref_off - hdr->input_ref_off ||
+        hdr->output_ref_off > hdr->param_ref_off ||
+        output_ref_span > hdr->param_ref_off - hdr->output_ref_off ||
+        hdr->param_ref_off > hdr->execution_unit_off ||
+        param_ref_span > hdr->execution_unit_off - hdr->param_ref_off ||
+        hdr->execution_unit_off > hdr->execution_unit_input_ref_off ||
+        execution_unit_span >
+            hdr->execution_unit_input_ref_off - hdr->execution_unit_off ||
+        hdr->execution_unit_input_ref_off > hdr->execution_unit_output_ref_off ||
+        execution_unit_input_ref_span >
+            hdr->execution_unit_output_ref_off - hdr->execution_unit_input_ref_off ||
+        hdr->execution_unit_output_ref_off > hdr->memory_region_off ||
+        execution_unit_output_ref_span >
+            hdr->memory_region_off - hdr->execution_unit_output_ref_off ||
+        hdr->memory_region_off > hdr->transform_off ||
+        memory_region_span > hdr->transform_off - hdr->memory_region_off ||
+        hdr->transform_off > hdr->compute_off ||
+        transform_span > hdr->compute_off - hdr->transform_off ||
+        hdr->compute_off > hdr->kernel_config_off ||
+        compute_span > hdr->kernel_config_off - hdr->compute_off ||
+        hdr->kernel_config_off > hdr->attr_blob_off ||
+        kernel_config_span > hdr->attr_blob_off - hdr->kernel_config_off) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+
+    /* 与 serialize_partition_static() 使用同一固定表顺序重新推导全部边界。 */
+    static_cursor = sizeof(*hdr);
+    if (!image_take_aligned_block(&static_cursor, hdr->layer_desc_off,
+                                  layer_desc_span, hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor, hdr->value_desc_off,
+                                  value_desc_span, hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor, hdr->layer_io_off,
+                                  layer_io_span, hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor, hdr->input_ref_off,
+                                  input_ref_span, hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor, hdr->output_ref_off,
+                                  output_ref_span, hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor, hdr->param_ref_off,
+                                  param_ref_span, hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor, hdr->execution_unit_off,
+                                  execution_unit_span, hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor,
+                                  hdr->execution_unit_input_ref_off,
+                                  execution_unit_input_ref_span,
+                                  hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor,
+                                  hdr->execution_unit_output_ref_off,
+                                  execution_unit_output_ref_span,
+                                  hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor, hdr->memory_region_off,
+                                  memory_region_span, hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor, hdr->transform_off,
+                                  transform_span, hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor, hdr->compute_off,
+                                  compute_span, hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor, hdr->kernel_config_off,
+                                  kernel_config_span, hdr->static_size) ||
+        !image_take_aligned_block(&static_cursor, hdr->attr_blob_off,
+                                  hdr->attr_blob_size, hdr->static_size) ||
+        !image_align_up_u32(static_cursor, CONFINFER_MODEL_IMAGE_ALIGNMENT,
+                            &static_cursor) ||
+        static_cursor != hdr->static_size) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
@@ -518,8 +1742,39 @@ TEE_Result ta_model_open_partition_image(const ta_model_t *model,
     view->input_refs = (const confinfer_model_image_value_ref_t *)(base + hdr->input_ref_off);
     view->output_refs = (const confinfer_model_image_value_ref_t *)(base + hdr->output_ref_off);
     view->param_refs = (const confinfer_model_image_param_ref_t *)(base + hdr->param_ref_off);
+    view->execution_units = (const confinfer_model_image_execution_unit_t *)
+        (base + hdr->execution_unit_off);
+    view->execution_unit_input_refs = (const confinfer_model_image_value_ref_t *)
+        (base + hdr->execution_unit_input_ref_off);
+    view->execution_unit_output_refs = (const confinfer_model_image_value_ref_t *)
+        (base + hdr->execution_unit_output_ref_off);
+    view->memory_regions = (const confinfer_model_image_memory_region_t *)
+        (base + hdr->memory_region_off);
+    view->transforms = (const confinfer_model_image_transform_t *)(base + hdr->transform_off);
+    view->computes = (const confinfer_model_image_compute_t *)
+        (base + hdr->compute_off);
+    view->kernel_configs = (const confinfer_model_image_kernel_config_t *)
+        (base + hdr->kernel_config_off);
     view->attr_blob = base + hdr->attr_blob_off;
-    return TEE_SUCCESS;
+    view->runtime_base = (uint8_t *)model->image_data + entry->runtime_off;
+    view->runtime_size = entry->runtime_size;
+    {
+        const TEE_Result result =
+            validate_compute_plan(view, ta_model_image_header(model));
+
+        if (result != TEE_SUCCESS) {
+            const confinfer_model_image_memory_region_t *control =
+                find_memory_region(
+                    view, CONFINFER_MODEL_IMAGE_REGION_PARALLEL_CONTROL);
+
+            EMSG("ModelImage partition validation failed: partition=%u "
+                 "res=0x%x computes=%u runtime_size=%u "
+                 "control_size=%u",
+                 partition_id, result, hdr->compute_count, entry->runtime_size,
+                 control ? control->size : 0U);
+        }
+        return result;
+    }
 }
 
 static ta_value_t *value_by_id(ta_partition_t *part, confinfer_value_id_t value_id)
@@ -547,11 +1802,11 @@ static TEE_Result build_partition_values(ta_partition_t *part,
         return TEE_SUCCESS;
     }
     /*
-     * 每个 runtime value 绑定到 runtime_data 中固定的切片
-     * 当前不进行基于生命周期的复用
-     * 因为当前首先需要让 image 布局与执行语义保持明确且易于检查
+     * 普通 value 绑定到 runtime_data 中固定的切片.
+     * 融合中间 value 只有语义对象 data.ptr 保持为空. 它不能进入
+     * reference backend 而是由已验证的 fused kernel 在寄存器中消除.
      */
-    runtime_data = (uint8_t *)view->header + view->header->runtime_data_off;
+    runtime_data = view->runtime_base;
 
     part->values = TEE_Malloc(view->header->value_count * sizeof(*part->values),
                               TEE_MALLOC_FILL_ZERO);
@@ -567,11 +1822,15 @@ static TEE_Result build_partition_values(ta_partition_t *part,
         dst->producer_layer_id = src->producer_layer_id;
         dst->output_index = src->output_index;
         dst->kind = src->kind;
-        if (src->data_offset > view->header->runtime_data_size ||
-            src->byte_size > view->header->runtime_data_size - src->data_offset) {
+        if (!value_storage_is_valid(view, src)) {
             return TEE_ERROR_BAD_PARAMETERS;
         }
-        ta_data_init_from_value_desc(&dst->data, src, runtime_data + src->data_offset);
+        if (src->storage == CONFINFER_MODEL_IMAGE_VALUE_STORAGE_RUNTIME_DATA) {
+            ta_data_init_from_value_desc(&dst->data, src,
+                                         runtime_data + src->data_offset);
+        } else {
+            ta_data_init_from_value_desc(&dst->data, src, NULL);
+        }
 
         switch (src->role) {
         case CONFINFER_MODEL_IMAGE_VALUE_INPUT:
@@ -632,6 +1891,8 @@ static TEE_Result build_partition_layers(const ta_model_t *model,
         dst->layer_id = src->layer_id;
         dst->layer_type = src->layer_type;
         dst->layer_flags = src->flags;
+        dst->workspace = NULL;
+        dst->workspace_bytes = src->workspace_bytes;
         dst->input_value_count = io->input_ref_count;
         dst->output_value_count = io->output_ref_count;
         dst->param_ref_count = io->param_ref_count;
@@ -699,11 +1960,101 @@ static TEE_Result build_partition_layers(const ta_model_t *model,
     return TEE_SUCCESS;
 }
 
-TEE_Result ta_model_materialize_partition(const ta_model_t *model,
+static ta_param_t *find_layer_param_by_role(ta_partition_t *part,
+                                            ta_layer_t *layer,
+                                            uint32_t role)
+{
+    uint32_t i = 0;
+
+    if (!part || !layer || !part->params) {
+        return NULL;
+    }
+    for (i = 0; i < layer->param_ref_count; ++i) {
+        if (layer->param_refs[i].role == role) {
+            return &part->params[layer->param_begin + i];
+        }
+    }
+    return NULL;
+}
+
+ta_param_t *ta_runtime_find_layer_param_by_role(ta_partition_t *part,
+                                                ta_layer_t *layer,
+                                                uint32_t role)
+{
+    return find_layer_param_by_role(part, layer, role);
+}
+
+static const confinfer_model_image_memory_region_t *find_partition_memory_region(
+    const ta_partition_t *part, uint32_t region_id)
+{
+    uint32_t i = 0;
+
+    if (!part || !part->memory_regions) {
+        return NULL;
+    }
+    for (i = 0; i < part->memory_region_count; ++i) {
+        if (part->memory_regions[i].region_id == region_id) {
+            return &part->memory_regions[i];
+        }
+    }
+    return NULL;
+}
+
+static uint8_t *partition_region_data(ta_model_t *model,
+                                      ta_partition_t *part,
+                                      const confinfer_model_image_memory_region_t *region)
+{
+    const confinfer_model_image_header_t *header = ta_model_image_header(model);
+
+    if (!model || !part || !region || !header) {
+        return NULL;
+    }
+    if (region->storage == CONFINFER_MODEL_IMAGE_STORAGE_MODEL_PARAM_DATA) {
+        return (uint8_t *)model->image_data + header->param_data_off + region->offset;
+    }
+    if (region->storage == CONFINFER_MODEL_IMAGE_STORAGE_PARTITION_RUNTIME) {
+        return part->runtime_base + region->offset;
+    }
+    return NULL;
+}
+
+const confinfer_model_image_memory_region_t *
+ta_runtime_find_partition_memory_region(const ta_partition_t *part,
+                                        uint32_t region_id)
+{
+    return find_partition_memory_region(part, region_id);
+}
+
+uint8_t *ta_runtime_partition_region_data(
+    ta_model_t *model, ta_partition_t *part,
+    const confinfer_model_image_memory_region_t *region)
+{
+    return partition_region_data(model, part, region);
+}
+
+void *ta_runtime_region_data(ta_model_t *model,
+                             ta_partition_t *part,
+                             uint32_t region_id,
+                             uint32_t min_size)
+{
+    const confinfer_model_image_memory_region_t *region =
+        find_partition_memory_region(part, region_id);
+
+    if (!region || !(region->flags & CONFINFER_MODEL_IMAGE_REGION_FLAG_ENABLED) ||
+        min_size > region->size) {
+        return NULL;
+    }
+    return partition_region_data(model, part, region);
+}
+
+TEE_Result ta_model_materialize_partition(ta_model_t *model,
                                           confinfer_partition_id_t partition_id,
                                           ta_partition_t *part)
 {
     ta_partition_image_view_t view;
+#if CONFINFER_TA_ENABLE_TIMING
+    confinfer_ta_timer_t prepare_timer;
+#endif
     TEE_Result res = TEE_SUCCESS;
 
     if (!model || !part || !model->is_registered) {
@@ -726,6 +2077,38 @@ TEE_Result ta_model_materialize_partition(const ta_model_t *model,
     part->output_count = view.header->output_count;
     part->internal_count = view.header->internal_count;
     part->value_count = view.header->value_count;
+    part->execution_unit_count = view.header->execution_unit_count;
+    part->compute_count = view.header->compute_count;
+    part->kernel_config_count = view.header->kernel_config_count;
+    part->memory_region_count = view.header->memory_region_count;
+    part->transform_count = view.header->transform_count;
+    part->execution_units = view.execution_units;
+    part->computes = view.computes;
+    part->kernel_configs = view.kernel_configs;
+    part->memory_regions = view.memory_regions;
+    part->transforms = view.transforms;
+    part->static_base = (const uint8_t *)view.header;
+    part->runtime_base = view.runtime_base;
+    part->runtime_size = view.runtime_size;
+
+    {
+        const confinfer_model_image_memory_region_t *control_region =
+            find_partition_memory_region(
+                part, CONFINFER_MODEL_IMAGE_REGION_PARALLEL_CONTROL);
+
+        if (!control_region ||
+            control_region->storage !=
+                CONFINFER_MODEL_IMAGE_STORAGE_PARTITION_RUNTIME ||
+            control_region->offset > part->runtime_size ||
+            control_region->size >
+                part->runtime_size - control_region->offset) {
+            ta_partition_release(part);
+            return TEE_ERROR_BAD_PARAMETERS;
+        }
+        part->parallel_control_base =
+            part->runtime_base + control_region->offset;
+        part->parallel_control_size = control_region->size;
+    }
 
     res = build_partition_values(part, &view);
     if (res != TEE_SUCCESS) {
@@ -738,6 +2121,48 @@ TEE_Result ta_model_materialize_partition(const ta_model_t *model,
         ta_partition_release(part);
         return res;
     }
+
+    {
+        const confinfer_model_image_memory_region_t *workspace_region =
+            find_partition_memory_region(part, CONFINFER_MODEL_IMAGE_REGION_WORKSPACE);
+        uint32_t i = 0;
+
+        if (workspace_region &&
+            (workspace_region->flags & CONFINFER_MODEL_IMAGE_REGION_FLAG_ENABLED)) {
+            if (workspace_region->storage !=
+                    CONFINFER_MODEL_IMAGE_STORAGE_PARTITION_RUNTIME ||
+                workspace_region->offset > part->runtime_size ||
+                workspace_region->size > part->runtime_size - workspace_region->offset) {
+                ta_partition_release(part);
+                return TEE_ERROR_BAD_PARAMETERS;
+            }
+            for (i = 0; i < part->layer_count; ++i) {
+                if (part->layers[i].workspace_bytes > workspace_region->size) {
+                    ta_partition_release(part);
+                    return TEE_ERROR_BAD_PARAMETERS;
+                }
+                part->layers[i].workspace = part->runtime_base + workspace_region->offset;
+            }
+        }
+    }
+
+#if CONFINFER_TA_ENABLE_TIMING
+    confinfer_ta_timer_start(&prepare_timer);
+#endif
+    if (model->worker_view) {
+        return TEE_SUCCESS;
+    }
+    res = ta_runtime_apply_prepare_transforms(model, part);
+    if (res != TEE_SUCCESS) {
+        ta_partition_release(part);
+        return res;
+    }
+    TEE_MemFill(part->parallel_control_base, 0, part->parallel_control_size);
+#if CONFINFER_TA_ENABLE_TIMING
+    IMSG("[perf][ta] prepare_partition=%u transform_elapsed_ms=%llu",
+         partition_id,
+         (unsigned long long)confinfer_ta_timer_elapsed_ms(&prepare_timer));
+#endif
 
     return TEE_SUCCESS;
 }
@@ -772,6 +2197,29 @@ ta_value_t *ta_partition_find_value_by_id(ta_partition_t *part,
                                           confinfer_value_id_t value_id)
 {
     return value_by_id(part, value_id);
+}
+
+bool ta_model_invocations_are_quiescent(const ta_model_t *model)
+{
+    uint32_t i = 0;
+
+    if (!model || !model->is_registered || !model->partitions) {
+        return false;
+    }
+    for (i = 0; i < model->partition_count; ++i) {
+        const ta_partition_t *part = &model->partitions[i];
+        const uint32_t *control = (const uint32_t *)part->parallel_control_base;
+        const uint32_t state = control && part->parallel_control_size >= 8U ?
+            __atomic_load_n(&control[1], __ATOMIC_ACQUIRE) :
+            CONFINFER_PARALLEL_INVOCATION_IDLE;
+
+        if (state != CONFINFER_PARALLEL_INVOCATION_IDLE &&
+            state != CONFINFER_PARALLEL_INVOCATION_COMPLETED &&
+            state != CONFINFER_PARALLEL_INVOCATION_FAILED) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void ta_model_release(ta_model_t *model)
