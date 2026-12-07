@@ -1,0 +1,16 @@
+# TA dev-kit products are rebuilt from ta/sub.mk and must not become source inputs.
+ta/**/*.o
+ta/**/*.o.*
+ta/**/*.d
+ta/**/*.cmd
+ta/**/*.elf
+ta/**/*.stripped.elf
+ta/**/*.dmp
+ta/**/*.map
+ta/**/*.ta
+ta/.ta.ld.d
+ta/out/
+ta/dyn_list
+ta/ta.lds
+host/out/
+host/libconfinfer_host.a

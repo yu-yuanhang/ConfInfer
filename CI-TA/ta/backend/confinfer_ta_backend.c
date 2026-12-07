@@ -20,6 +20,7 @@ static const char *layer_type_name(uint32_t layer_type)
     case CONFINFER_LAYER_GROUPNORM: return "groupnorm";
     case CONFINFER_LAYER_RELU: return "relu";
     case CONFINFER_LAYER_SIGMOID: return "sigmoid";
+    case CONFINFER_LAYER_GELU: return "gelu";
     case CONFINFER_LAYER_DROPOUT: return "dropout";
     case CONFINFER_LAYER_FLATTEN: return "flatten";
     case CONFINFER_LAYER_BIASADD: return "biasadd";
@@ -66,6 +67,8 @@ static const char *kernel_name(uint32_t kernel_id)
         return "ta_execute_mul_fp32_neon_u8";
     case CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16:
         return "ta_execute_sigmoid_fp32_neonfma_rr1_lut64_p2_u16";
+    case CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8:
+        return "ta_execute_gelu_fp32_neonfma_rational_12_10_u8";
     case CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA:
         return "ta_execute_softmax_fp32_neonfma";
     case CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8:
@@ -124,6 +127,8 @@ static TEE_Result default_execute_layer(const ta_backend_t *backend,
         return ta_execute_relu_fp32(ctx);
     case CONFINFER_LAYER_SIGMOID:
         return ta_execute_sigmoid_fp32(ctx);
+    case CONFINFER_LAYER_GELU:
+        return ta_execute_gelu_fp32(ctx);
     case CONFINFER_LAYER_DROPOUT:
         return ta_execute_dropout_fp32(ctx);
     case CONFINFER_LAYER_SOFTMAX:
@@ -618,6 +623,7 @@ static TEE_Result execute_unit(const ta_backend_t *backend,
     case CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_RELU_FP32_9P8C_NEONFMA:
         return execute_packed_conv2d_unit(model, partition, unit, config, tile);
     case CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON:
+    case CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16:
     case CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA:
     case CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON:
@@ -652,6 +658,9 @@ static TEE_Result execute_unit(const ta_backend_t *backend,
             return ta_execute_concat_x32_copy_nc_range(&ctx, tile->m_begin, tile->m_size);
         if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON)
             return ta_execute_relu_fp32_neon_range(&ctx, tile->m_begin, tile->m_size);
+        if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8)
+            return ta_execute_gelu_fp32_neonfma_u8_range(
+                &ctx, tile->m_begin, tile->m_size);
         if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16)
             return ta_execute_sigmoid_fp32_neonfma_u16_range(
                 &ctx, tile->m_begin, tile->m_size);
@@ -929,11 +938,3 @@ TEE_Result ta_backend_execute_partition(const ta_backend_t *backend,
     return backend->execute_partition(backend, model, partition);
 }
 
-TEE_Result ta_backend_execute_layer(const ta_backend_t *backend,
-                                    ta_layer_exec_ctx_t *ctx)
-{
-    if (!backend || !backend->execute_layer) {
-        return TEE_ERROR_BAD_PARAMETERS;
-    }
-    return backend->execute_layer(backend, ctx);
-}

@@ -80,6 +80,7 @@ enum class LayerType : UINT {
     ADD,
     MUL,
     CONCAT,
+    GELU,
 };
 
 // Params_t 生命周期归属问题 Layer 或是 OpSignature

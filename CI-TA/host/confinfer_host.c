@@ -2,33 +2,6 @@
 
 #include <string.h>
 
-static TEEC_Result invoke_parallel_platform_command(
-    confinfer_teec_client_t *client,
-    uint32_t command,
-    const void *request,
-    size_t request_size,
-    confinfer_parallel_platform_rsp_t *response,
-    uint32_t *err_origin)
-{
-    confinfer_teec_memref_t mem0;
-    confinfer_teec_memref_t mem1;
-
-    if (!client || !client->is_open || !request || !request_size ||
-        !response || !err_origin) {
-        return TEEC_ERROR_BAD_PARAMETERS;
-    }
-
-    mem0.buffer = (void *)request;
-    mem0.size = request_size;
-    mem1.buffer = response;
-    mem1.size = sizeof(*response);
-    return confinfer_teec_invoke_command(
-        client, command,
-        TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_TEMP_OUTPUT,
-                         TEEC_NONE, TEEC_NONE),
-        &mem0, &mem1, NULL, NULL, err_origin);
-}
-
 static TEEC_Result invoke_model_lease_command(
     confinfer_teec_client_t *client, uint32_t command,
     const confinfer_model_lease_req_t *request,
@@ -40,7 +13,8 @@ static TEEC_Result invoke_model_lease_command(
     if (!client || !client->is_open || !request || !response || !err_origin ||
         request->version != CONFINFER_PROTOCOL_VERSION ||
         request->model_id == CONFINFER_INVALID_MODEL_ID ||
-        !request->region_handle || request->flags) {
+        !request->region_handle ||
+        (request->flags & ~CONFINFER_REGION_FLAG_SHMEM)) {
         return TEEC_ERROR_BAD_PARAMETERS;
     }
     mem0.buffer = (void *)request;
@@ -71,132 +45,6 @@ TEEC_Result confinfer_teec_detach_model(
 {
     return invoke_model_lease_command(client, TA_CONFINFER_CMD_DETACH_MODEL,
                                       req, rsp, err_origin);
-}
-
-TEEC_Result confinfer_teec_parallel_platform_create(
-    confinfer_teec_client_t *client,
-    const confinfer_parallel_platform_create_req_t *req,
-    confinfer_parallel_platform_rsp_t *rsp,
-    uint32_t *err_origin)
-{
-    if (!req || req->version != CONFINFER_PROTOCOL_VERSION ||
-        !req->phys_addr || !req->region_size ||
-        (uint64_t)(size_t)req->region_size != req->region_size) {
-        return TEEC_ERROR_BAD_PARAMETERS;
-    }
-
-    return invoke_parallel_platform_command(
-        client, TA_CONFINFER_CMD_PARALLEL_PLATFORM_CREATE, req, sizeof(*req),
-        rsp, err_origin);
-}
-
-TEEC_Result confinfer_teec_parallel_platform_attach(
-    confinfer_teec_client_t *client,
-    const confinfer_parallel_platform_handle_req_t *req,
-    confinfer_parallel_platform_rsp_t *rsp,
-    uint32_t *err_origin)
-{
-    if (!req || req->version != CONFINFER_PROTOCOL_VERSION ||
-        !req->region_handle) {
-        return TEEC_ERROR_BAD_PARAMETERS;
-    }
-
-    return invoke_parallel_platform_command(
-        client, TA_CONFINFER_CMD_PARALLEL_PLATFORM_ATTACH, req, sizeof(*req),
-        rsp, err_origin);
-}
-
-TEEC_Result confinfer_teec_parallel_platform_detach(
-    confinfer_teec_client_t *client,
-    const confinfer_parallel_platform_handle_req_t *req,
-    confinfer_parallel_platform_rsp_t *rsp,
-    uint32_t *err_origin)
-{
-    if (!req || req->version != CONFINFER_PROTOCOL_VERSION ||
-        !req->region_handle) {
-        return TEEC_ERROR_BAD_PARAMETERS;
-    }
-
-    return invoke_parallel_platform_command(
-        client, TA_CONFINFER_CMD_PARALLEL_PLATFORM_DETACH, req, sizeof(*req),
-        rsp, err_origin);
-}
-
-TEEC_Result confinfer_teec_parallel_platform_release(
-    confinfer_teec_client_t *client,
-    const confinfer_parallel_platform_handle_req_t *req,
-    confinfer_parallel_platform_rsp_t *rsp,
-    uint32_t *err_origin)
-{
-    if (!req || req->version != CONFINFER_PROTOCOL_VERSION ||
-        !req->region_handle) {
-        return TEEC_ERROR_BAD_PARAMETERS;
-    }
-
-    return invoke_parallel_platform_command(
-        client, TA_CONFINFER_CMD_PARALLEL_PLATFORM_RELEASE, req, sizeof(*req),
-        rsp, err_origin);
-}
-
-TEEC_Result confinfer_teec_parallel_platform_spin(
-    confinfer_teec_client_t *client,
-    uint32_t timeout_ms,
-    uint32_t *start_ms,
-    uint32_t *end_ms,
-    uint32_t *err_origin)
-{
-    TEEC_Operation operation;
-    TEEC_Result res;
-
-    if (!client || !client->is_open || !timeout_ms || !start_ms || !end_ms ||
-        !err_origin) {
-        return TEEC_ERROR_BAD_PARAMETERS;
-    }
-
-    memset(&operation, 0, sizeof(operation));
-    operation.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INOUT, TEEC_NONE,
-                                            TEEC_NONE, TEEC_NONE);
-    operation.params[0].value.a = timeout_ms;
-    res = TEEC_InvokeCommand(&client->sess, TA_CONFINFER_CMD_PARALLEL_PLATFORM_SPIN,
-                             &operation, err_origin);
-    if (res == TEEC_SUCCESS) {
-        *start_ms = operation.params[0].value.a;
-        *end_ms = operation.params[0].value.b;
-    }
-    return res;
-}
-
-TEEC_Result confinfer_teec_parallel_platform_panic(
-    confinfer_teec_client_t *client,
-    uint32_t *err_origin)
-{
-    return confinfer_teec_invoke_command(
-        client, TA_CONFINFER_CMD_PARALLEL_PLATFORM_PANIC,
-        TEEC_PARAM_TYPES(TEEC_NONE, TEEC_NONE, TEEC_NONE, TEEC_NONE),
-        NULL, NULL, NULL, NULL, err_origin);
-}
-
-TEEC_Result confinfer_teec_parallel_platform_freeze_layout(
-    confinfer_teec_client_t *client,
-    const confinfer_parallel_platform_freeze_req_t *req,
-    uint32_t *err_origin)
-{
-    confinfer_teec_memref_t mem0;
-
-    if (!client || !client->is_open || !req || !err_origin ||
-        req->version != CONFINFER_PROTOCOL_VERSION || !req->region_handle ||
-        !req->static_span_size ||
-        req->static_span_size != req->runtime_span_offset ||
-        !req->runtime_span_size) {
-        return TEEC_ERROR_BAD_PARAMETERS;
-    }
-    mem0.buffer = (void *)req;
-    mem0.size = sizeof(*req);
-    return confinfer_teec_invoke_command(
-        client, TA_CONFINFER_CMD_PARALLEL_PLATFORM_FREEZE_LAYOUT,
-        TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_NONE, TEEC_NONE,
-                         TEEC_NONE),
-        &mem0, NULL, NULL, NULL, err_origin);
 }
 
 TEEC_Result confinfer_teec_prepare_model_image_trustspan(
@@ -615,4 +463,51 @@ TEEC_Result confinfer_teec_parallel_worker(
         TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_TEMP_OUTPUT,
                          TEEC_NONE, TEEC_NONE),
         &mem0, &mem1, NULL, NULL, err_origin);
+}
+
+static TEEC_Result invoke_shared_image_command(
+    confinfer_teec_client_t *client, uint32_t command,
+    uint32_t param_types, void *temporary0, size_t temporary0_size,
+    confinfer_teec_shared_image_t *image, void *temporary2,
+    size_t temporary2_size, void *temporary3, size_t temporary3_size,
+    uint32_t *err_origin)
+{
+    TEEC_Operation operation;
+
+    if (!client || !client->is_open || !temporary0 || !temporary0_size ||
+        !image || !image->is_allocated || !image->memory.buffer ||
+        !image->memory.size || !err_origin) {
+        return TEEC_ERROR_BAD_PARAMETERS;
+    }
+    memset(&operation, 0, sizeof(operation));
+    operation.paramTypes = param_types;
+    operation.params[0].tmpref.buffer = temporary0;
+    operation.params[0].tmpref.size = temporary0_size;
+    operation.params[1].memref.parent = &image->memory;
+    operation.params[1].memref.offset = 0;
+    operation.params[1].memref.size = image->memory.size;
+    operation.params[2].tmpref.buffer = temporary2;
+    operation.params[2].tmpref.size = temporary2_size;
+    operation.params[3].tmpref.buffer = temporary3;
+    operation.params[3].tmpref.size = temporary3_size;
+    return TEEC_InvokeCommand(&client->sess, command, &operation, err_origin);
+}
+
+TEEC_Result confinfer_teec_prepare_model_image_shared(
+    confinfer_teec_client_t *client,
+    const confinfer_prepare_model_image_req_t *req,
+    confinfer_teec_shared_image_t *image,
+    confinfer_prepare_model_image_rsp_t *rsp,
+    uint32_t *err_origin)
+{
+    if (!req || !rsp || !image || req->version != CONFINFER_PROTOCOL_VERSION ||
+        req->image_size != image->memory.size) {
+        return TEEC_ERROR_BAD_PARAMETERS;
+    }
+    return invoke_shared_image_command(
+        client, TA_CONFINFER_CMD_PREPARE_MODEL_IMAGE_SHARED,
+        TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_WHOLE,
+                         TEEC_MEMREF_TEMP_OUTPUT, TEEC_NONE),
+        (void *)req, sizeof(*req), image, rsp, sizeof(*rsp), NULL, 0,
+        err_origin);
 }

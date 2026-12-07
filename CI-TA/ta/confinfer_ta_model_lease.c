@@ -1,8 +1,8 @@
 #include <tee_internal_api.h>
 
 #include <confinfer_ta_commands.h>
+#include <confinfer_ta_image_region.h>
 #include <confinfer_ta_runtime.h>
-#include <confinfer_ta_span_client.h>
 
 static uint32_t lease_status(TEE_Result result)
 {
@@ -28,6 +28,7 @@ static void init_lease_response(confinfer_model_lease_rsp_t *response,
     response->model_id = request->model_id;
     response->region_handle = request->region_handle;
     response->image_size = request->image_size;
+    response->flags = request->flags;
 }
 
 TEE_Result confinfer_ta_attach_model(void *sess_ctx, uint32_t param_types,
@@ -54,15 +55,17 @@ TEE_Result confinfer_ta_attach_model(void *sess_ctx, uint32_t param_types,
     if (!request || !response ||
         request->version != CONFINFER_PROTOCOL_VERSION ||
         request->model_id == CONFINFER_INVALID_MODEL_ID ||
-        !request->region_handle || !request->image_size || request->flags) {
+        !request->region_handle || !request->image_size ||
+        !confinfer_image_region_flags_valid(request->flags)) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
     if (session->worker_region_handle) {
         result = TEE_ERROR_BUSY;
         goto out;
     }
-    result = confinfer_span_attach_model_image(request->region_handle,
-                                               &ta_vaddr, &mapped_size);
+    result = confinfer_image_region_attach(
+        &session->image_region, request->flags, request->region_handle,
+        &ta_vaddr, &mapped_size);
     if (result != TEE_SUCCESS) {
         goto out;
     }
@@ -82,13 +85,16 @@ TEE_Result confinfer_ta_attach_model(void *sess_ctx, uint32_t param_types,
         ta_model_release(model);
         goto rollback_mapping;
     }
-    model->span_handle = request->region_handle;
+    model->region_handle = request->region_handle;
+    model->region_flags = request->flags;
     session->worker_model_id = request->model_id;
     session->worker_region_handle = request->region_handle;
+    session->worker_region_flags = request->flags;
     goto out;
 
 rollback_mapping:
-    (void)confinfer_span_detach_model_image(request->region_handle);
+    (void)confinfer_image_region_detach(
+        &session->image_region, request->flags, request->region_handle);
 out:
     init_lease_response(response, request, result);
     params[1].memref.size = sizeof(*response);
@@ -115,9 +121,11 @@ TEE_Result confinfer_ta_detach_model(void *sess_ctx, uint32_t param_types,
     request = params[0].memref.buffer;
     response = params[1].memref.buffer;
     if (!request || !response ||
-        request->version != CONFINFER_PROTOCOL_VERSION || request->flags ||
+        request->version != CONFINFER_PROTOCOL_VERSION ||
+        !confinfer_image_region_flags_valid(request->flags) ||
         request->model_id != session->worker_model_id ||
         request->region_handle != session->worker_region_handle ||
+        request->flags != session->worker_region_flags ||
         !request->region_handle) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
@@ -126,11 +134,13 @@ TEE_Result confinfer_ta_detach_model(void *sess_ctx, uint32_t param_types,
         result = TEE_ERROR_BUSY;
         goto out;
     }
-    result = confinfer_span_detach_model_image(request->region_handle);
+    result = confinfer_image_region_detach(
+        &session->image_region, request->flags, request->region_handle);
     if (result == TEE_SUCCESS) {
         ta_model_release(model);
         session->worker_model_id = CONFINFER_INVALID_MODEL_ID;
         session->worker_region_handle = 0;
+        session->worker_region_flags = 0;
     }
 out:
     init_lease_response(response, request, result);

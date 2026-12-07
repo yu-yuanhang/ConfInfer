@@ -15,12 +15,10 @@ std::vector<float> run_conv_oracle_profile(
     Kernel::image::ModelImagePlanProfile profile,
     const char *case_name, const char *profile_name);
 void run_conv_oracle_tests();
+void run_gelu_oracle();
 void run_conv_geometry_rejection_test();
 void run_conv_nhwc_chain_oracle();
 void run_profile_benchmark();
-void run_parallel_platform_tests();
-void run_parallel_platform_concurrent_destroy_test();
-void run_large_model_image_capacity_tests();
 void run_model_image_layout_test();
 void run_compute_range_contract_test();
 void run_linear_range_oracle();

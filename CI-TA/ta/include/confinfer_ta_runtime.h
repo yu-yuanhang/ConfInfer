@@ -177,7 +177,8 @@ struct ta_model {
     /* Worker leases validate and materialize views without prepare-time writes. */
     uint32_t worker_view;
     size_t image_mapping_size;
-    uint32_t span_handle;
+    uint32_t region_handle;
+    uint32_t region_flags;
 };
 
 typedef struct {

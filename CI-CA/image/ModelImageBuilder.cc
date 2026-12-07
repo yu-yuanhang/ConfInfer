@@ -975,6 +975,7 @@ PartitionImageData build_partition_image(
 
         if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON ||
             config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8 ||
             config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON ||
             config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8 ||
             config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8 ||
@@ -1334,7 +1335,7 @@ ModelImage ModelImageBuilder::build(
 {
     const ModelImageExecMode exec_mode =
         profile == ModelImagePlanProfile::PARALLEL ?
-            ModelImageExecMode::TEE_PARALLEL_TRUSTSPAN :
+            ModelImageExecMode::TEE_PARALLEL :
             ModelImageExecMode::TEE_SINGLE;
     if (execution_slot_count == 0U) {
         execution_slot_count =

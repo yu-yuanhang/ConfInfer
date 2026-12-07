@@ -52,9 +52,11 @@ static ta_model_t *find_model(confinfer_model_id_t id)
 static bool supports_parallel(const ta_model_t *model)
 {
     const confinfer_model_image_header_t *header = ta_model_image_header(model);
-    return model && model->span_handle && header &&
+    return model && header && !model->image_owned &&
         header->plan_profile == CONFINFER_MODEL_IMAGE_PLAN_PARALLEL &&
-        header->exec_mode == CONFINFER_MODEL_IMAGE_EXEC_TEE_PARALLEL_TRUSTSPAN;
+        (header->exec_mode == CONFINFER_MODEL_IMAGE_EXEC_TEE_PARALLEL ||
+         header->exec_mode ==
+             CONFINFER_MODEL_IMAGE_EXEC_TEE_PARALLEL_TRUSTSPAN);
 }
 
 static uint32_t status_for(TEE_Result result)

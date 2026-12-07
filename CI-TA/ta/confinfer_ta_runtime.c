@@ -101,7 +101,8 @@ static void ta_release_model_image(ta_model_t *model)
     model->image_owned = 0;
     model->worker_view = 0;
     model->image_mapping_size = 0;
-    model->span_handle = 0;
+    model->region_handle = 0;
+    model->region_flags = 0;
     model->partition_count = 0;
     model->param_count = 0;
     model->is_registered = 0;
@@ -1041,6 +1042,7 @@ static bool kernel_config_shape_is_valid(
                config->mr == 2U && config->nr == 8U && config->nc != 0U;
     case CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON:
     case CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16:
+    case CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON:
     case CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8:
@@ -1051,7 +1053,8 @@ static bool kernel_config_shape_is_valid(
                config->nr ==
                    (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 ?
                         16U :
-                    (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8 ||
+                    (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8 ||
+                     config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8 ||
                      config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8 ||
                      config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8) ?
                         8U : 4U) &&
@@ -1380,6 +1383,7 @@ static TEE_Result validate_compute_plan(
         case CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D:
             if ((config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON &&
                  config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 &&
+                 config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8 &&
                  config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA &&
                  config->kernel_id != CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON &&
                  config->kernel_id !=
@@ -1410,7 +1414,9 @@ static TEE_Result validate_compute_plan(
                 failure_reason = 15;
                 goto out;
             }
-            if ((config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON &&
+            if ((config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8 &&
+                 view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_GELU) ||
+                (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON &&
                  view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_RELU) ||
                 (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 &&
                  view->layers[unit->layer_begin].layer_type != CONFINFER_LAYER_SIGMOID) ||
@@ -1471,6 +1477,35 @@ static TEE_Result validate_compute_plan(
                     compute->range[1] != input->dims[1]) {
                     failure_reason = 16;
                     goto out;
+                }
+            }
+            if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8) {
+                const confinfer_model_image_layer_io_t *io =
+                    &view->layer_ios[unit->layer_begin];
+                const confinfer_model_image_value_desc_t *input = NULL;
+                const confinfer_model_image_value_desc_t *output = NULL;
+                if (io->input_ref_count != 1U || io->output_ref_count != 1U) {
+                    failure_reason = 16;
+                    goto out;
+                }
+                input = find_value_desc(view, view->input_refs[io->input_ref_begin].value_id);
+                output = find_value_desc(view, view->output_refs[io->output_ref_begin].value_id);
+                if (!input || !output ||
+                    input->dtype != CONFINFER_DTYPE_FP32 ||
+                    output->dtype != CONFINFER_DTYPE_FP32 ||
+                    input->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NATIVE ||
+                    output->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NATIVE ||
+                    input->elem_count != output->elem_count ||
+                    input->ndim != output->ndim ||
+                    compute->range[0] != input->elem_count) {
+                    failure_reason = 16;
+                    goto out;
+                }
+                for (uint32_t d = 0; d < input->ndim; ++d) {
+                    if (input->dims[d] != output->dims[d]) {
+                        failure_reason = 16;
+                        goto out;
+                    }
                 }
             }
             if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW) {

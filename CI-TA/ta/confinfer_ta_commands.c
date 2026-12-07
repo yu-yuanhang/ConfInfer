@@ -4,6 +4,7 @@
 #include <conf_infer_ta.h>
 #include <confinfer_ta_backend.h>
 #include <confinfer_ta_commands.h>
+#include <confinfer_ta_image_region.h>
 #include <confinfer_ta_runtime.h>
 #include <confinfer_ta_span_client.h>
 
@@ -67,12 +68,14 @@ void confinfer_ta_session_reset(void *sess_ctx)
     if (session->worker_region_handle) {
         ta_model_t *model = ta_model_find(session->worker_model_id);
 
-        (void)confinfer_span_detach_model_image(
+        (void)confinfer_image_region_detach(
+            &session->image_region, session->worker_region_flags,
             session->worker_region_handle);
         if (model) {
             ta_model_release(model);
         }
         session->worker_region_handle = 0;
+        session->worker_region_flags = 0;
         session->worker_model_id = CONFINFER_INVALID_MODEL_ID;
     }
     reset_prepare_image_upload(session);
@@ -212,6 +215,7 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
                         TEE_PARAM_TYPE_MEMREF_OUTPUT,
                         TEE_PARAM_TYPE_NONE,
                         TEE_PARAM_TYPE_NONE);
+    confinfer_ta_session_t *session = as_session(sess_ctx);
     const confinfer_prepare_model_image_trustspan_req_t *req = NULL;
     confinfer_prepare_model_image_rsp_t *rsp = NULL;
     ta_model_t *model = NULL;
@@ -223,9 +227,7 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
     TEE_Result res = TEE_SUCCESS;
     const char *failure_stage = "request validation";
 
-    (void)sess_ctx;
-
-    if (param_types != exp_param_types ||
+    if (!session || param_types != exp_param_types ||
         params[0].memref.size != sizeof(*req) ||
         params[1].memref.size < sizeof(*rsp)) {
         EMSG("TrustSpan prepare rejected command parameters");
@@ -249,7 +251,7 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
 
     failure_stage = "model ensure";
     res = ta_model_ensure(req->model_id, &model);
-    if (res == TEE_SUCCESS && (model->image_data || model->span_handle)) {
+    if (res == TEE_SUCCESS && (model->image_data || model->region_handle)) {
         failure_stage = "model already attached";
         res = TEE_ERROR_BAD_STATE;
     }
@@ -273,20 +275,23 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
     }
     if (res == TEE_SUCCESS) {
         image_header = ta_model_image_header(model);
-        model->span_handle = span_handle;
+        model->region_handle = span_handle;
+        model->region_flags = 0;
         failure_stage = "Span static/runtime freeze";
         if (!image_header) {
             res = TEE_ERROR_BAD_FORMAT;
         } else {
-            res = confinfer_span_freeze_model_layout(
-                span_handle, image_header->static_span_size,
+            res = confinfer_image_region_freeze_layout(
+                &session->image_region, 0, span_handle,
+                image_header->static_span_size,
                 image_header->runtime_span_offset, image_header->runtime_span_size);
         }
     }
     // 若 PTA 映射已成功 但 Image 校验或 runtime 展开失败
     // 仍必须执行完整 release 撤销映射和 TZC 保护
     if (res != TEE_SUCCESS && span_handle) {
-        const TEE_Result release_res = confinfer_span_release_model_image(span_handle);
+        const TEE_Result release_res = confinfer_image_region_release(
+            &session->image_region, 0, span_handle);
 
         if (release_res == TEE_SUCCESS) {
             region_released = true;
@@ -296,7 +301,7 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
             }
         } else {
             if (model) {
-                model->span_handle = span_handle;
+                model->region_handle = span_handle;
             }
             EMSG("TrustSpan prepare release failed: res=0x%x", release_res);
         }
@@ -317,6 +322,75 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
     }
     params[1].memref.size = sizeof(*rsp);
     return res;
+}
+
+TEE_Result confinfer_ta_prepare_model_image_shared(void *sess_ctx,
+                                                   uint32_t param_types,
+                                                   TEE_Param params[4])
+{
+    const uint32_t expected = TEE_PARAM_TYPES(
+        TEE_PARAM_TYPE_MEMREF_INPUT, TEE_PARAM_TYPE_MEMREF_INOUT,
+        TEE_PARAM_TYPE_MEMREF_OUTPUT, TEE_PARAM_TYPE_NONE);
+    confinfer_ta_session_t *session = as_session(sess_ctx);
+    const confinfer_prepare_model_image_req_t *request = params[0].memref.buffer;
+    confinfer_prepare_model_image_rsp_t *response = params[2].memref.buffer;
+    ta_model_t *model = NULL;
+    const confinfer_model_image_header_t *header = NULL;
+    uint64_t ta_vaddr = 0;
+    uint32_t region_handle = 0;
+    TEE_Result result = TEE_SUCCESS;
+
+    if (!session || param_types != expected ||
+        params[0].memref.size != sizeof(*request) ||
+        params[2].memref.size < sizeof(*response) || !request || !response ||
+        request->version != CONFINFER_PROTOCOL_VERSION ||
+        request->model_id == CONFINFER_INVALID_MODEL_ID || request->flags ||
+        !request->image_size || request->image_size != params[1].memref.size ||
+        !params[1].memref.buffer) {
+        return TEE_ERROR_BAD_PARAMETERS;
+    }
+    TEE_MemFill(response, 0, sizeof(*response));
+    response->version = CONFINFER_PROTOCOL_VERSION;
+    response->model_id = request->model_id;
+    result = ta_model_ensure(request->model_id, &model);
+    if (result == TEE_SUCCESS && model->image_data)
+        result = TEE_ERROR_BAD_STATE;
+    if (result == TEE_SUCCESS)
+        result = confinfer_image_region_create_shared(
+            &session->image_region, 1U, request->image_size,
+            &ta_vaddr, &region_handle);
+    if (result == TEE_SUCCESS)
+        result = ta_model_attach_image(model, (void *)(uintptr_t)ta_vaddr,
+                                       request->image_size,
+                                       request->image_size);
+    if (result == TEE_SUCCESS) {
+        header = ta_model_image_header(model);
+        if (!header)
+            result = TEE_ERROR_BAD_FORMAT;
+        else
+            result = confinfer_image_region_freeze_layout(
+                &session->image_region, CONFINFER_REGION_FLAG_SHMEM,
+                region_handle,
+                header->static_span_size, header->runtime_span_offset,
+                header->runtime_span_size);
+    }
+    if (result == TEE_SUCCESS) {
+        model->region_handle = region_handle;
+        model->region_flags = CONFINFER_REGION_FLAG_SHMEM;
+        response->loaded_image_size = request->image_size;
+        response->region_handle = region_handle;
+        response->flags = CONFINFER_REGION_FLAG_SHMEM;
+    } else {
+        if (region_handle)
+            (void)confinfer_image_region_release(
+                &session->image_region, CONFINFER_REGION_FLAG_SHMEM,
+                region_handle);
+        if (model) ta_model_release(model);
+    }
+    response->status = result == TEE_SUCCESS ? CONFINFER_STATUS_OK :
+                                               CONFINFER_STATUS_BAD_REQUEST;
+    params[2].memref.size = sizeof(*response);
+    return result;
 }
 
 TEE_Result confinfer_ta_prepare_model_image_begin(void *sess_ctx,
@@ -497,22 +571,18 @@ TEE_Result confinfer_ta_exec_partition(void *sess_ctx,
                         TEE_PARAM_TYPE_MEMREF_INPUT,
                         TEE_PARAM_TYPE_MEMREF_INOUT,
                         TEE_PARAM_TYPE_MEMREF_OUTPUT);
-    const confinfer_exec_partition_req_t *req = NULL;
-    const uint8_t *input_blob = NULL;
-    uint8_t *output_blob = NULL;
-    confinfer_exec_partition_rsp_t *rsp = NULL;
+    const confinfer_exec_partition_req_t *req = params[0].memref.buffer;
+    const uint8_t *input_blob = params[1].memref.buffer;
+    uint8_t *output_blob = params[2].memref.buffer;
+    confinfer_exec_partition_rsp_t *rsp = params[3].memref.buffer;
     TEE_Result res = TEE_SUCCESS;
 
+    (void)sess_ctx;
     if (param_types != exp_param_types ||
         params[0].memref.size != sizeof(*req) ||
         params[3].memref.size < sizeof(*rsp)) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
-
-    req = (const confinfer_exec_partition_req_t *)params[0].memref.buffer;
-    input_blob = (const uint8_t *)params[1].memref.buffer;
-    output_blob = (uint8_t *)params[2].memref.buffer;
-    rsp = (confinfer_exec_partition_rsp_t *)params[3].memref.buffer;
     if (!req || !rsp ||
         req->version != CONFINFER_PROTOCOL_VERSION ||
         req->model_id == CONFINFER_INVALID_MODEL_ID ||
@@ -865,8 +935,9 @@ TEE_Result confinfer_ta_unload_model(void *sess_ctx,
                         TEE_PARAM_TYPE_MEMREF_OUTPUT,
                         TEE_PARAM_TYPE_NONE,
                         TEE_PARAM_TYPE_NONE);
-    const confinfer_unload_model_req_t *req = NULL;
-    confinfer_unload_model_rsp_t *rsp = NULL;
+    confinfer_ta_session_t *session = as_session(sess_ctx);
+    const confinfer_unload_model_req_t *req = params[0].memref.buffer;
+    confinfer_unload_model_rsp_t *rsp = params[1].memref.buffer;
     ta_model_t *model = NULL;
 
     if (param_types != exp_param_types ||
@@ -874,15 +945,11 @@ TEE_Result confinfer_ta_unload_model(void *sess_ctx,
         params[1].memref.size < sizeof(*rsp)) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
-
-    req = (const confinfer_unload_model_req_t *)params[0].memref.buffer;
-    rsp = (confinfer_unload_model_rsp_t *)params[1].memref.buffer;
     if (!req || !rsp ||
         req->version != CONFINFER_PROTOCOL_VERSION ||
         req->model_id == CONFINFER_INVALID_MODEL_ID) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
-
     TEE_MemFill(rsp, 0, sizeof(*rsp));
     rsp->version = CONFINFER_PROTOCOL_VERSION;
     rsp->model_id = req->model_id;
@@ -894,7 +961,6 @@ TEE_Result confinfer_ta_unload_model(void *sess_ctx,
         return TEE_SUCCESS;
     }
 
-    (void)sess_ctx;
     if (!ta_model_invocations_are_quiescent(model)) {
         rsp->status = CONFINFER_STATUS_NOT_READY;
         params[1].memref.size = sizeof(*rsp);
@@ -903,9 +969,11 @@ TEE_Result confinfer_ta_unload_model(void *sess_ctx,
 
     // confinfer_ta_unload_model 现在区分两类 Image：
     // - image_owned == 1：默认 bridge 上传的 Image 由 runtime 内部 TEE_Free
-    // - span_handle != 0：TrustSpan Image 先完成 RELEASE_SHARED 再销毁 runtime 视图
-    if (model->span_handle) {
-        TEE_Result res = confinfer_span_release_model_image(model->span_handle);
+    // - region_handle != 0：先由对应后端释放共享 Region 再销毁 runtime 视图
+    if (model->region_handle) {
+        TEE_Result res = confinfer_image_region_release(
+            &session->image_region, model->region_flags,
+            model->region_handle);
 
         if (res != TEE_SUCCESS) {
             rsp->status = CONFINFER_STATUS_BAD_REQUEST;
@@ -919,33 +987,5 @@ TEE_Result confinfer_ta_unload_model(void *sess_ctx,
     ta_model_release(model);
     rsp->status = CONFINFER_STATUS_OK;
     params[1].memref.size = sizeof(*rsp);
-    return TEE_SUCCESS;
-}
-
-TEE_Result confinfer_ta_inc_value(void *sess_ctx, uint32_t param_types, TEE_Param params[4])
-{
-    (void)sess_ctx;
-
-    if (param_types != TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INOUT,
-                                       TEE_PARAM_TYPE_NONE,
-                                       TEE_PARAM_TYPE_NONE,
-                                       TEE_PARAM_TYPE_NONE)) {
-        return TEE_ERROR_BAD_PARAMETERS;
-    }
-    params[0].value.a += 1;
-    return TEE_SUCCESS;
-}
-
-TEE_Result confinfer_ta_dec_value(void *sess_ctx, uint32_t param_types, TEE_Param params[4])
-{
-    (void)sess_ctx;
-
-    if (param_types != TEE_PARAM_TYPES(TEE_PARAM_TYPE_VALUE_INOUT,
-                                       TEE_PARAM_TYPE_NONE,
-                                       TEE_PARAM_TYPE_NONE,
-                                       TEE_PARAM_TYPE_NONE)) {
-        return TEE_ERROR_BAD_PARAMETERS;
-    }
-    params[0].value.a -= 1;
     return TEE_SUCCESS;
 }

@@ -6,9 +6,8 @@ get_filename_component(CONFINFER_BUILD_DIR_NAME "${CMAKE_BINARY_DIR}" NAME)
 get_filename_component(CONFINFER_REPO_ROOT
     "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
 set(CONFINFER_DEFAULT_BUILDROOT_AARCH64 OFF)
-if(CONFINFER_BUILD_DIR_NAME STREQUAL "build_arrch"
-   OR CONFINFER_BUILD_DIR_NAME STREQUAL "build_aarch"
-   OR CONFINFER_BUILD_DIR_NAME STREQUAL "build_aarch64")
+# Recognize variant build directories (for example build_aarch_0/1).
+if(CONFINFER_BUILD_DIR_NAME MATCHES "^build_(arrch|aarch|aarch64)(_[0-9]+)?$")
     set(CONFINFER_DEFAULT_BUILDROOT_AARCH64 ON)
 endif()
 
@@ -92,7 +91,7 @@ message(STATUS "TRUSTSPAN = ${TRUSTSPAN}")
 if(ENABLE_TEE_BRIDGE EQUAL 1 AND TRUSTSPAN EQUAL 1)
     message(STATUS "TEE bridge variant = TrustSpan")
 elseif(ENABLE_TEE_BRIDGE EQUAL 1)
-    message(STATUS "TEE bridge variant = Default TEE")
+    message(STATUS "TEE bridge variant = GP shared-memory")
 else()
     message(STATUS "TEE bridge variant = Disabled")
 endif()
@@ -146,7 +145,9 @@ if(ENABLE_TEE_BRIDGE EQUAL 1)
     # CI-TA remains the source of truth. optee_examples is only the build and
     # Buildroot installation mirror consumed by the FVP image build.
     add_custom_target(confinfer_tee_bridge_prepare
-        COMMAND bash "${CONFINFER_CI_TA_SYNC_SCRIPT}"
+        COMMAND ${CMAKE_COMMAND} -E env
+            "CONFINFER_CI_TA_REPO_ROOT=${CONFINFER_REPO_ROOT}"
+            bash "${CONFINFER_CI_TA_SYNC_SCRIPT}"
         WORKING_DIRECTORY "${CONFINFER_CI_TA_DIR}"
         COMMENT "Syncing CI-TA sources for the TEE bridge")
 

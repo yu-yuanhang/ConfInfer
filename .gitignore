@@ -1,0 +1,58 @@
+.codex
+.codex_build/
+.agents/
+.vscode
+skills
+
+# local build outputs
+**/build/
+**/build_*/
+**/build-*/
+**/cmake-build-*/
+**/CMakeFiles/
+**/CMakeCache.txt
+**/cmake_install.cmake
+**/CTestTestfile.cmake
+**/.cache/
+*.o
+*.a
+*.so
+*.so.*
+*.out
+*.log
+*.tmp
+*~
+
+# local clangd / compile db helpers
+**/.clangd
+**/compile_commands.json
+
+# Python cache
+**/__pycache__/
+*.py[cod]
+
+# runtime logs
+CI-CA/Logger/logs/
+
+# generated binaries
+example/HPC-ML/gemm_bench_x
+example/1-optee/demo/confinfer_demo
+example/1-optee/demo/out/
+
+# experimental datasets and model artifacts
+example/3-experimental/dataset/
+example/3-experimental/**/*.pt
+example/3-experimental/**/*.pth
+example/3-experimental/**/export/
+example/3-experimental/**/*.bin
+example/3-experimental/**/params.json
+
+# local development records and plans; keep usage documentation
+*.md
+*.markdown
+!README.md
+/docs/
+token.txt
+
+# local scratch files
+111

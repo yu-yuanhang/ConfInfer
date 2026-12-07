@@ -13,10 +13,18 @@ extern "C" {
 #endif
 
 typedef struct {
-    TEEC_Context ctx;
+    TEEC_Context owned_ctx;
+    TEEC_Context *ctx;
     TEEC_Session sess;
     uint32_t is_open;
+    uint32_t owns_context;
 } confinfer_teec_client_t;
+
+typedef struct {
+    TEEC_SharedMemory memory;
+    void *registered_buffer;
+    uint32_t is_allocated;
+} confinfer_teec_shared_image_t;
 
 typedef struct {
     void *buffer;
@@ -33,6 +41,11 @@ typedef struct {
 TEEC_Result confinfer_teec_open(confinfer_teec_client_t *client,
                                 uint32_t *err_origin);
 void confinfer_teec_close(confinfer_teec_client_t *client);
+TEEC_Result confinfer_teec_shared_image_allocate(
+    confinfer_teec_client_t *client,
+    confinfer_teec_shared_image_t *image,
+    size_t size);
+void confinfer_teec_shared_image_release(confinfer_teec_shared_image_t *image);
 
 /*
  * 这里暴露这些通用调用函数
@@ -80,43 +93,6 @@ TEEC_Result confinfer_teec_unload_model(confinfer_teec_client_t *client,
                                         confinfer_unload_model_rsp_t *rsp,
                                         uint32_t *err_origin);
 
-/* 阶段 5.0 的固定 VA 共享 TrustSpan 生命周期接口。 */
-TEEC_Result confinfer_teec_parallel_platform_create(
-    confinfer_teec_client_t *client,
-    const confinfer_parallel_platform_create_req_t *req,
-    confinfer_parallel_platform_rsp_t *rsp,
-    uint32_t *err_origin);
-TEEC_Result confinfer_teec_parallel_platform_attach(
-    confinfer_teec_client_t *client,
-    const confinfer_parallel_platform_handle_req_t *req,
-    confinfer_parallel_platform_rsp_t *rsp,
-    uint32_t *err_origin);
-TEEC_Result confinfer_teec_parallel_platform_detach(
-    confinfer_teec_client_t *client,
-    const confinfer_parallel_platform_handle_req_t *req,
-    confinfer_parallel_platform_rsp_t *rsp,
-    uint32_t *err_origin);
-TEEC_Result confinfer_teec_parallel_platform_release(
-    confinfer_teec_client_t *client,
-    const confinfer_parallel_platform_handle_req_t *req,
-    confinfer_parallel_platform_rsp_t *rsp,
-    uint32_t *err_origin);
-/* value-only 握手：timeout_ms 是等待对方的上限，不是固定忙等时间；输出安全侧起止毫秒。 */
-TEEC_Result confinfer_teec_parallel_platform_spin(
-    confinfer_teec_client_t *client,
-    uint32_t timeout_ms,
-    uint32_t *start_ms,
-    uint32_t *end_ms,
-    uint32_t *err_origin);
-/* 仅用于测试：验证已附着 worker 实例异常退出时的清理。 */
-TEEC_Result confinfer_teec_parallel_platform_panic(
-    confinfer_teec_client_t *client,
-    uint32_t *err_origin);
-TEEC_Result confinfer_teec_parallel_platform_freeze_layout(
-    confinfer_teec_client_t *client,
-    const confinfer_parallel_platform_freeze_req_t *req,
-    uint32_t *err_origin);
-
 TEEC_Result confinfer_teec_parallel_capability(
     confinfer_teec_client_t *client,
     uint32_t *max_workers,
@@ -144,6 +120,12 @@ TEEC_Result confinfer_teec_detach_model(
     confinfer_teec_client_t *client,
     const confinfer_model_lease_req_t *req,
     confinfer_model_lease_rsp_t *rsp,
+    uint32_t *err_origin);
+TEEC_Result confinfer_teec_prepare_model_image_shared(
+    confinfer_teec_client_t *client,
+    const confinfer_prepare_model_image_req_t *req,
+    confinfer_teec_shared_image_t *image,
+    confinfer_prepare_model_image_rsp_t *rsp,
     uint32_t *err_origin);
 
 #ifdef __cplusplus

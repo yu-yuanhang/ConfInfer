@@ -209,6 +209,7 @@ uint32_t kernel_isa_flags(uint32_t kernel_id)
     case CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16:
+    case CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA:
     case CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_MATMUL_FP32_PACKED_NEON_4X8:
@@ -862,6 +863,19 @@ ModelImagePlan ModelImagePlanner::makePlan(
                     partition_plan.kernel_configs,
                     CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16,
                     1, 16, 4096);
+            }
+            if (single_core && unit_plan.kernel_config_id == 0U &&
+                part.topo()[topo_index]->type() == Kernel::core::LayerType::GELU &&
+                part.topo()[topo_index]->inputNum() == 1U &&
+                part.topo()[topo_index]->outputNum() == 1U &&
+                part.topo()[topo_index]->input(0).data.dtype == Kernel::core::DataType::FP32 &&
+                part.topo()[topo_index]->output(0).data.dtype == Kernel::core::DataType::FP32 &&
+                part.topo()[topo_index]->input(0).data.shape.size ==
+                    part.topo()[topo_index]->output(0).data.shape.size) {
+                unit_plan.kernel_config_id = ensure_kernel_config(
+                    partition_plan.kernel_configs,
+                    CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8,
+                    1, 8, 4096);
             }
             if (single_core && unit_plan.kernel_config_id == 0U &&
                 part.topo()[topo_index]->type() == Kernel::core::LayerType::SOFTMAX &&

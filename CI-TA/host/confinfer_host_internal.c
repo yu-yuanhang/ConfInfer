@@ -1,5 +1,6 @@
 #include "confinfer_host_internal.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /*
@@ -32,21 +33,64 @@ TEEC_Result confinfer_teec_open(confinfer_teec_client_t *client,
 
     memset(client, 0, sizeof(*client));
 
-    res = TEEC_InitializeContext(NULL, &client->ctx);
+    res = TEEC_InitializeContext(NULL, &client->owned_ctx);
     if (res != TEEC_SUCCESS) {
         return res;
     }
+    client->ctx = &client->owned_ctx;
+    client->owns_context = 1;
 
-    res = TEEC_OpenSession(&client->ctx, &client->sess, &uuid,
+    res = TEEC_OpenSession(client->ctx, &client->sess, &uuid,
                            TEEC_LOGIN_PUBLIC, NULL, NULL, err_origin);
     if (res != TEEC_SUCCESS) {
-        TEEC_FinalizeContext(&client->ctx);
+        TEEC_FinalizeContext(client->ctx);
         memset(client, 0, sizeof(*client));
         return res;
     }
 
     client->is_open = 1;
     return TEEC_SUCCESS;
+}
+
+TEEC_Result confinfer_teec_shared_image_allocate(
+    confinfer_teec_client_t *client,
+    confinfer_teec_shared_image_t *image,
+    size_t size)
+{
+    TEEC_Result res;
+
+    if (!client || !client->is_open || !client->ctx || !image || !size) {
+        return TEEC_ERROR_BAD_PARAMETERS;
+    }
+    memset(image, 0, sizeof(*image));
+    if (posix_memalign(&image->registered_buffer, 4096U, size) != 0) {
+        image->registered_buffer = NULL;
+        return TEEC_ERROR_OUT_OF_MEMORY;
+    }
+    image->memory.buffer = image->registered_buffer;
+    image->memory.size = size;
+    image->memory.flags = TEEC_MEM_INPUT | TEEC_MEM_OUTPUT;
+    /*
+     * Register CA-owned memory instead of allocating from the implementation's
+     * contiguous shared-memory pool.  ModelImage can be tens of MiB and must
+     * remain one GP shared-memory object across controller/worker sessions.
+     */
+    res = TEEC_RegisterSharedMemory(client->ctx, &image->memory);
+    if (res == TEEC_SUCCESS) {
+        image->is_allocated = 1;
+    } else {
+        free(image->registered_buffer);
+        memset(image, 0, sizeof(*image));
+    }
+    return res;
+}
+
+void confinfer_teec_shared_image_release(confinfer_teec_shared_image_t *image)
+{
+    if (!image || !image->is_allocated) return;
+    TEEC_ReleaseSharedMemory(&image->memory);
+    free(image->registered_buffer);
+    memset(image, 0, sizeof(*image));
 }
 
 TEEC_Result confinfer_teec_invoke_value(confinfer_teec_client_t *client,
@@ -130,7 +174,9 @@ void confinfer_teec_close(confinfer_teec_client_t *client)
     }
 
     TEEC_CloseSession(&client->sess);
-    TEEC_FinalizeContext(&client->ctx);
+    if (client->owns_context && client->ctx) {
+        TEEC_FinalizeContext(client->ctx);
+    }
     memset(client, 0, sizeof(*client));
 }
 

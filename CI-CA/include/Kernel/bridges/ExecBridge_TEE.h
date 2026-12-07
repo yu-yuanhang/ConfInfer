@@ -48,9 +48,9 @@ public:
                                 const Kernel::image::ModelImage& image) = 0;
     virtual bool unloadModel(confinfer_model_id_t model_id, bool strict) = 0;
     // 执行控制
-    virtual bool executePartition(confinfer_model_id_t model_id,
-                            confinfer_partition_id_t partition_id,
-                            const ExecIOBlob& io_blob) = 0;
+    bool executePartition(confinfer_model_id_t model_id,
+                          confinfer_partition_id_t partition_id,
+                          const ExecIOBlob& io_blob);
 
     /* Each slot enters TEE once. Range distribution and synchronization are
      * entirely resident in the trusted runtime. */
@@ -77,21 +77,22 @@ private:
     uint32_t _parallel_worker_count = 1;
 };
 
-class ExecBridge_TEE_Default final : public ExecBridge_TEE {
+class ExecBridge_TEE_SharedMemory final : public ExecBridge_TEE {
 public:
-    ExecBridge_TEE_Default() = default;
-    ~ExecBridge_TEE_Default() override = default;
+    ExecBridge_TEE_SharedMemory() = default;
+    ~ExecBridge_TEE_SharedMemory() override;
 
     bool loadModelImage(confinfer_model_id_t model_id,
                         const Kernel::image::ModelImage& image) override;
     bool unloadModel(confinfer_model_id_t model_id, bool strict) override;
-    bool executePartition(confinfer_model_id_t model_id,
-                          confinfer_partition_id_t partition_id,
-                          const ExecIOBlob& io_blob) override;
+
+private:
+    ParallelWorkerPool *parallelWorkerPool() override { return &_worker_pool; }
+    ParallelWorkerPool _worker_pool;
+    confinfer_teec_shared_image_t _shared_image{};
 };
 
-
-
+#if TRUSTSPAN
 struct TrustSpanModelRegion {
     int fd = -1;
     uint8_t *ree_addr = nullptr;
@@ -102,17 +103,12 @@ struct TrustSpanModelRegion {
 class ExecBridge_TEE_TrustSpan final : public ExecBridge_TEE {
 public:
     ExecBridge_TEE_TrustSpan();
-    // ExecBridge_TEE_TrustSpan 的析构函数 比较特殊
-    // 关键是涉及到各种情况下 操作失败后 程序推出后 ree 侧驱动申请的物理页释放问题
-    // 这个对应的生命周期的关系 思来想去还是 交给 Bridge 最合适
+    // TrustSpan bridge 负责在失败或进程退出时释放 REE 驱动申请的物理页。
     ~ExecBridge_TEE_TrustSpan() override;
 
     bool loadModelImage(confinfer_model_id_t model_id,
                         const Kernel::image::ModelImage& image) override;
     bool unloadModel(confinfer_model_id_t model_id, bool strict) override;
-    bool executePartition(confinfer_model_id_t model_id,
-                          confinfer_partition_id_t partition_id,
-                          const ExecIOBlob& io_blob) override;
 
 private:
     ParallelWorkerPool *parallelWorkerPool() override { return &_worker_pool; }
@@ -147,6 +143,7 @@ private:
     TrustSpanModelRegion _model_region;
     ParallelWorkerPool _worker_pool;
 };
+#endif
 
 std::unique_ptr<ExecBridge_TEE> createCompiledTEEBridge();
 

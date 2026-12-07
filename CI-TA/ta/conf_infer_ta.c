@@ -112,6 +112,9 @@ TEE_Result TA_InvokeCommandEntryPoint(void __maybe_unused *sess_ctx,
     case TA_CONFINFER_CMD_PREPARE_MODEL_IMAGE_TRUSTSPAN:
         return confinfer_ta_prepare_model_image_trustspan(sess_ctx, param_types,
                                                            params);
+    case TA_CONFINFER_CMD_PREPARE_MODEL_IMAGE_SHARED:
+        return confinfer_ta_prepare_model_image_shared(sess_ctx, param_types,
+                                                        params);
     case TA_CONFINFER_CMD_PREPARE_MODEL_IMAGE_BEGIN:
         return confinfer_ta_prepare_model_image_begin(sess_ctx, param_types, params);
     case TA_CONFINFER_CMD_PREPARE_MODEL_IMAGE_CHUNK:
@@ -142,31 +145,6 @@ TEE_Result TA_InvokeCommandEntryPoint(void __maybe_unused *sess_ctx,
         return confinfer_ta_parallel_execute(sess_ctx, param_types, params);
     case TA_CONFINFER_CMD_PARALLEL_WORKER:
         return confinfer_ta_parallel_worker(sess_ctx, param_types, params);
-    case TA_CONFINFER_CMD_PARALLEL_PLATFORM_CREATE:
-        return confinfer_ta_parallel_platform_create(sess_ctx, param_types, params);
-    case TA_CONFINFER_CMD_PARALLEL_PLATFORM_ATTACH:
-        return confinfer_ta_parallel_platform_attach(sess_ctx, param_types, params);
-    case TA_CONFINFER_CMD_PARALLEL_PLATFORM_DETACH:
-        return confinfer_ta_parallel_platform_detach(sess_ctx, param_types, params);
-    case TA_CONFINFER_CMD_PARALLEL_PLATFORM_RELEASE:
-        return confinfer_ta_parallel_platform_release(sess_ctx, param_types, params);
-    case TA_CONFINFER_CMD_PARALLEL_PLATFORM_SPIN:
-        return confinfer_ta_parallel_platform_spin(sess_ctx, param_types, params);
-    case TA_CONFINFER_CMD_PARALLEL_PLATFORM_PANIC:
-        return confinfer_ta_parallel_platform_panic(sess_ctx, param_types, params);
-    case TA_CONFINFER_CMD_PARALLEL_PLATFORM_STATUS:
-        return confinfer_ta_parallel_platform_status(sess_ctx, param_types, params);
-    case TA_CONFINFER_CMD_PARALLEL_PLATFORM_CHECK_WINDOW:
-        return confinfer_ta_parallel_platform_check_window(sess_ctx, param_types, params);
-    case TA_CONFINFER_CMD_PARALLEL_PLATFORM_EXCHANGE:
-        return confinfer_ta_parallel_platform_exchange(sess_ctx, param_types, params);
-    case TA_CONFINFER_CMD_PARALLEL_PLATFORM_FREEZE_LAYOUT:
-        return confinfer_ta_parallel_platform_freeze_layout(sess_ctx, param_types,
-                                                            params);
-    case TA_CONFINFER_CMD_INC_VALUE:
-        return confinfer_ta_inc_value(sess_ctx, param_types, params);
-    case TA_CONFINFER_CMD_DEC_VALUE:
-        return confinfer_ta_dec_value(sess_ctx, param_types, params);
     default:
         return TEE_ERROR_BAD_PARAMETERS;
     }

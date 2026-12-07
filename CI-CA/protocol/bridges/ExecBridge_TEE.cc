@@ -136,6 +136,49 @@ void ExecBridge_TEE::close()
     _loaded_model_id = CONFINFER_INVALID_MODEL_ID;
 }
 
+bool ExecBridge_TEE::executePartition(
+    confinfer_model_id_t model_id,
+    confinfer_partition_id_t partition_id,
+    const ExecIOBlob& io_blob)
+{
+    confinfer_exec_partition_req_t req{};
+    confinfer_exec_partition_rsp_t rsp{};
+    uint32_t err_origin = 0;
+
+    EXIT_ERROR_CHECK_EQ(false, ready(),
+                        "ExecBridge_TEE session is not open");
+    EXIT_ERROR_CHECK_NE(model_id, loadedModelId(),
+                        "ExecBridge_TEE execute with unloaded model");
+
+    req.version = CONFINFER_PROTOCOL_VERSION;
+    req.model_id = model_id;
+    req.partition_id = partition_id;
+    req.input_count = io_blob.input_count;
+    req.output_count = io_blob.output_count;
+    req.input_bytes = io_blob.input_bytes;
+    req.output_bytes = io_blob.output_bytes;
+    req.flags = 0;
+
+    const TEEC_Result result = confinfer_teec_exec_partition(
+        client(), &req, io_blob.input_data, io_blob.input_bytes,
+        io_blob.output_data, io_blob.output_bytes, &rsp, &err_origin);
+    if (result != TEEC_SUCCESS) {
+        log_exec_partition_response("execute partition", result,
+                                    err_origin, rsp);
+        return false;
+    }
+
+    EXIT_ERROR_CHECK_NE(CONFINFER_PROTOCOL_VERSION, rsp.version,
+                        "ExecBridge_TEE exec response version mismatch");
+    EXIT_ERROR_CHECK_NE(model_id, rsp.model_id,
+                        "ExecBridge_TEE exec response model_id mismatch");
+    EXIT_ERROR_CHECK_NE(partition_id, rsp.partition_id,
+                        "ExecBridge_TEE exec response partition_id mismatch");
+    EXIT_ERROR_CHECK_NE(CONFINFER_STATUS_OK, rsp.status,
+                        "ExecBridge_TEE exec remote failed");
+    return true;
+}
+
 bool ExecBridge_TEE::configureParallelWorkers(uint32_t requested,
                                                uint32_t *effective)
 {
@@ -211,9 +254,9 @@ bool ExecBridge_TEE::executePartitionParallel(
     if (workers_ok) {
         const auto begin = std::chrono::steady_clock::now();
         result = confinfer_teec_parallel_execute(
-            client(), &execute_req, io_blob.input_data, io_blob.input_bytes,
-            io_blob.output_data, io_blob.output_bytes, &execute_rsp,
-            &err_origin);
+            client(), &execute_req, io_blob.input_data,
+            io_blob.input_bytes, io_blob.output_data,
+            io_blob.output_bytes, &execute_rsp, &err_origin);
         const auto end = std::chrono::steady_clock::now();
         controller_teec_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin)
@@ -302,7 +345,7 @@ bool ExecBridge_TEE::executePartitionParallel(
     return true;
 }
 
-bool ExecBridge_TEE_Default::loadModelImage(confinfer_model_id_t model_id,
+bool ExecBridge_TEE_SharedMemory::loadModelImage(confinfer_model_id_t model_id,
                                             const Kernel::image::ModelImage& image)
 {
     confinfer_prepare_model_image_req_t req{};
@@ -310,34 +353,88 @@ bool ExecBridge_TEE_Default::loadModelImage(confinfer_model_id_t model_id,
     uint32_t err_origin = 0;
     TEEC_Result res = TEEC_SUCCESS;
 
-    EXIT_ERROR_CHECK_EQ(false, ready(), "ExecBridge_TEE_Default session is not open");
+    EXIT_ERROR_CHECK_EQ(false, ready(), "ExecBridge_TEE_SharedMemory session is not open");
     if (loadedModelId() == model_id) {
         return true;
     }
+
+    const auto *header = image.header();
+    const bool parallel = header &&
+        header->plan_profile == CONFINFER_MODEL_IMAGE_PLAN_PARALLEL;
 
     req.version = CONFINFER_PROTOCOL_VERSION;
     req.model_id = model_id;
     req.image_size = static_cast<uint32_t>(image.size());
     req.flags = 0;
 
-    res = confinfer_teec_prepare_model_image(client(), &req,
-                                             image.data(), image.size(),
-                                             &rsp, &err_origin);
+    if (parallel && !_worker_pool.start(parallelWorkerCount())) {
+        std::cerr << "[confinfer][shared-image] worker pool start failed"
+                  << std::endl;
+        _worker_pool.stop();
+        return false;
+    }
+    res = confinfer_teec_shared_image_allocate(
+        client(), &_shared_image, image.size());
     if (res != TEEC_SUCCESS) {
+        std::cerr << "[confinfer][shared-image] registration failed result=0x"
+                  << std::hex << res << std::dec
+                  << " image_size=" << image.size() << std::endl;
+        _worker_pool.stop();
+        return false;
+    }
+    std::memcpy(_shared_image.memory.buffer, image.data(), image.size());
+    res = confinfer_teec_prepare_model_image_shared(
+        client(), &req, &_shared_image, &rsp, &err_origin);
+    if (res != TEEC_SUCCESS) {
+        std::cerr << "[confinfer][shared-image] prepare failed result=0x"
+                  << std::hex << res << " origin=0x" << err_origin
+                  << std::dec << " image_size=" << image.size() << std::endl;
+        _worker_pool.stop();
+        confinfer_teec_shared_image_release(&_shared_image);
         return false;
     }
 
     EXIT_ERROR_CHECK_NE(CONFINFER_PROTOCOL_VERSION, rsp.version,
-                        "ExecBridge_TEE_Default prepare image response version mismatch");
+                        "ExecBridge_TEE_SharedMemory prepare image response version mismatch");
     EXIT_ERROR_CHECK_NE(model_id, rsp.model_id,
-                        "ExecBridge_TEE_Default prepare image response model_id mismatch");
+                        "ExecBridge_TEE_SharedMemory prepare image response model_id mismatch");
     EXIT_ERROR_CHECK_NE(CONFINFER_STATUS_OK, rsp.status,
-                        "ExecBridge_TEE_Default prepare image remote failed");
+                        "ExecBridge_TEE_SharedMemory prepare image remote failed");
+    if (!rsp.region_handle || rsp.loaded_image_size != image.size() ||
+        (rsp.flags & ~CONFINFER_REGION_FLAG_SHMEM) ||
+        !(rsp.flags & CONFINFER_REGION_FLAG_SHMEM)) {
+        std::cerr << "[confinfer][shared-image] invalid fixed-region response"
+                  << std::endl;
+        _worker_pool.stop();
+        confinfer_teec_shared_image_release(&_shared_image);
+        return false;
+    }
+    if (parallel && !_worker_pool.attach(
+            model_id, rsp.region_handle, rsp.loaded_image_size, rsp.flags)) {
+        confinfer_unload_model_req_t unload_req{};
+        confinfer_unload_model_rsp_t unload_rsp{};
+        unload_req.version = CONFINFER_PROTOCOL_VERSION;
+        unload_req.model_id = model_id;
+        (void)confinfer_teec_unload_model(
+            client(), &unload_req, &unload_rsp, &err_origin);
+        _worker_pool.stop();
+        confinfer_teec_shared_image_release(&_shared_image);
+        return false;
+    }
     markModelLoaded(model_id);
     return true;
 }
 
-bool ExecBridge_TEE_Default::unloadModel(confinfer_model_id_t model_id, bool strict)
+ExecBridge_TEE_SharedMemory::~ExecBridge_TEE_SharedMemory()
+{
+    if (loadedModelId() != CONFINFER_INVALID_MODEL_ID) {
+        (void)unloadModel(loadedModelId(), false);
+    }
+    _worker_pool.stop();
+    confinfer_teec_shared_image_release(&_shared_image);
+}
+
+bool ExecBridge_TEE_SharedMemory::unloadModel(confinfer_model_id_t model_id, bool strict)
 {
     confinfer_unload_model_req_t req{};
     confinfer_unload_model_rsp_t rsp{};
@@ -353,70 +450,28 @@ bool ExecBridge_TEE_Default::unloadModel(confinfer_model_id_t model_id, bool str
     req.flags = 0;
     req.reserved0 = 0;
 
-    res = confinfer_teec_unload_model(client(), &req, &rsp, &err_origin);
+    if (!_worker_pool.detach(strict)) return false;
+    res = confinfer_teec_unload_model(
+        client(), &req, &rsp, &err_origin);
     if (strict) {
-        EXIT_ERROR_CHECK_NE(TEEC_SUCCESS, res, "ExecBridge_TEE_Default unload model failed");
+        EXIT_ERROR_CHECK_NE(TEEC_SUCCESS, res, "ExecBridge_TEE_SharedMemory unload model failed");
         EXIT_ERROR_CHECK_NE(CONFINFER_PROTOCOL_VERSION, rsp.version,
-                            "ExecBridge_TEE_Default unload response version mismatch");
+                            "ExecBridge_TEE_SharedMemory unload response version mismatch");
         EXIT_ERROR_CHECK_NE(model_id, rsp.model_id,
-                            "ExecBridge_TEE_Default unload response model_id mismatch");
+                            "ExecBridge_TEE_SharedMemory unload response model_id mismatch");
         EXIT_ERROR_CHECK_NE(CONFINFER_STATUS_OK, rsp.status,
-                            "ExecBridge_TEE_Default unload remote failed");
+                            "ExecBridge_TEE_SharedMemory unload remote failed");
     }
     if (res == TEEC_SUCCESS) {
         clearLoadedModel();
+        _worker_pool.stop();
+        confinfer_teec_shared_image_release(&_shared_image);
         return true;
     }
     return false;
 }
 
-bool ExecBridge_TEE_Default::executePartition(
-    confinfer_model_id_t model_id,
-    confinfer_partition_id_t partition_id,
-    const ExecIOBlob& io_blob)
-{
-    confinfer_exec_partition_req_t req{};
-    confinfer_exec_partition_rsp_t rsp{};
-    uint32_t err_origin = 0;
-    TEEC_Result res = TEEC_SUCCESS;
-
-    EXIT_ERROR_CHECK_EQ(false, ready(), "ExecBridge_TEE_Default session is not open");
-    EXIT_ERROR_CHECK_NE(model_id, loadedModelId(),
-                        "ExecBridge_TEE_Default execute with unloaded model");
-
-    req.version = CONFINFER_PROTOCOL_VERSION;
-    req.model_id = model_id;
-    req.partition_id = partition_id;
-    req.input_count = io_blob.input_count;
-    req.output_count = io_blob.output_count;
-    req.input_bytes = io_blob.input_bytes;
-    req.output_bytes = io_blob.output_bytes;
-    req.flags = 0;
-
-    res = confinfer_teec_exec_partition(client(), &req,
-                                        io_blob.input_data,
-                                        io_blob.input_bytes,
-                                        io_blob.output_data,
-                                        io_blob.output_bytes,
-                                        &rsp,
-                                        &err_origin);
-    if (res != TEEC_SUCCESS) {
-        log_exec_partition_response("default execute partition", res,
-                                    err_origin, rsp);
-        return false;
-    }
-
-    EXIT_ERROR_CHECK_NE(CONFINFER_PROTOCOL_VERSION, rsp.version,
-                        "ExecBridge_TEE_Default exec response version mismatch");
-    EXIT_ERROR_CHECK_NE(model_id, rsp.model_id,
-                        "ExecBridge_TEE_Default exec response model_id mismatch");
-    EXIT_ERROR_CHECK_NE(partition_id, rsp.partition_id,
-                        "ExecBridge_TEE_Default exec response partition_id mismatch");
-    EXIT_ERROR_CHECK_NE(CONFINFER_STATUS_OK, rsp.status,
-                        "ExecBridge_TEE_Default exec remote failed");
-    return true;
-}
-
+#if TRUSTSPAN
 bool ExecBridge_TEE_TrustSpan::allocateRegion(size_t size)
 {
 #if TRUSTSPAN
@@ -763,59 +818,14 @@ bool ExecBridge_TEE_TrustSpan::unloadModel(confinfer_model_id_t model_id, bool s
     return true;
 }
 
-bool ExecBridge_TEE_TrustSpan::executePartition(
-    confinfer_model_id_t model_id,
-    confinfer_partition_id_t partition_id,
-    const ExecIOBlob& io_blob)
-{
-    confinfer_exec_partition_req_t req{};
-    confinfer_exec_partition_rsp_t rsp{};
-    uint32_t err_origin = 0;
-    TEEC_Result res = TEEC_SUCCESS;
-
-    EXIT_ERROR_CHECK_EQ(false, ready(), "ExecBridge_TEE_TrustSpan session is not open");
-    EXIT_ERROR_CHECK_NE(model_id, loadedModelId(),
-                        "ExecBridge_TEE_TrustSpan execute with unloaded model");
-
-    req.version = CONFINFER_PROTOCOL_VERSION;
-    req.model_id = model_id;
-    req.partition_id = partition_id;
-    req.input_count = io_blob.input_count;
-    req.output_count = io_blob.output_count;
-    req.input_bytes = io_blob.input_bytes;
-    req.output_bytes = io_blob.output_bytes;
-    req.flags = 0;
-
-    res = confinfer_teec_exec_partition(client(), &req,
-                                        io_blob.input_data,
-                                        io_blob.input_bytes,
-                                        io_blob.output_data,
-                                        io_blob.output_bytes,
-                                        &rsp,
-                                        &err_origin);
-    if (res != TEEC_SUCCESS) {
-        log_exec_partition_response("TrustSpan execute partition", res,
-                                    err_origin, rsp);
-        return false;
-    }
-
-    EXIT_ERROR_CHECK_NE(CONFINFER_PROTOCOL_VERSION, rsp.version,
-                        "ExecBridge_TEE_TrustSpan exec response version mismatch");
-    EXIT_ERROR_CHECK_NE(model_id, rsp.model_id,
-                        "ExecBridge_TEE_TrustSpan exec response model_id mismatch");
-    EXIT_ERROR_CHECK_NE(partition_id, rsp.partition_id,
-                        "ExecBridge_TEE_TrustSpan exec response partition_id mismatch");
-    EXIT_ERROR_CHECK_NE(CONFINFER_STATUS_OK, rsp.status,
-                        "ExecBridge_TEE_TrustSpan exec remote failed");
-    return true;
-}
+#endif
 
 std::unique_ptr<ExecBridge_TEE> createCompiledTEEBridge()
 {
 #if ENABLE_TEE_BRIDGE && TRUSTSPAN
     return std::unique_ptr<ExecBridge_TEE>(new ExecBridge_TEE_TrustSpan());
 #elif ENABLE_TEE_BRIDGE
-    return std::unique_ptr<ExecBridge_TEE>(new ExecBridge_TEE_Default());
+    return std::unique_ptr<ExecBridge_TEE>(new ExecBridge_TEE_SharedMemory());
 #else
     return nullptr;
 #endif

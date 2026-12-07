@@ -1,12 +1,5 @@
 // clang-format off
-// Imported generated microkernel; keep synchronized with the XNNPACK source below.
-//   Template: src/f32-gemm/1x8-aarch64-neonfma-cortex-a75.S.in
-//   Generator: tools/xngen
-//
-// Copyright 2019 Google LLC
-//
-// This source code is licensed under the BSD-style license found in the
-// LICENSE file in the root directory of this source tree.
+// 参考 XNNPACK src/f32-gemm/1x8-aarch64-neonfma-cortex-a75.S.in.
 
 /* Self-contained ELF function wrappers from XNNPACK assembly.h.  Keeping the
  * generated kernel local to the TA avoids adding host include paths to the

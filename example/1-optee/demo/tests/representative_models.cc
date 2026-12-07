@@ -23,6 +23,16 @@ namespace {
 
 constexpr UINT kClasses = 100;
 
+// Test fixture only: compare carriers with identical parameter/input bytes.
+uint64_t fixture_hash(uint64_t hash, const void* data, size_t bytes) {
+    const auto* values = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < bytes; ++i) {
+        hash ^= values[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
 class ModelBuilder {
 public:
     Layer& conv(Value_t& input, UINT in_channels, UINT out_channels,
@@ -93,8 +103,31 @@ public:
     }
 
     void assign_tee() {
-        for (Layer* layer : layers)
+        uint64_t hash = UINT64_C(14695981039346656037);
+        uint32_t index = 0;
+        for (Layer* layer : layers) {
+            // Constructors use TIMESEED. Replace only Conv/Linear random
+            // parameters before prepare; preserve BN's identity defaults.
+            for (ParamRole role : {ParamRole::WEIGHT, ParamRole::BIAS,
+                                   ParamRole::RUNNING_MEAN, ParamRole::RUNNING_VAR}) {
+                const Data_t* parameter = layer->param(role);
+                if (!parameter || !parameter->ptr) continue;
+                if ((layer->type() == LayerType::CONV2D ||
+                     layer->type() == LayerType::LINEAR) &&
+                    (role == ParamRole::WEIGHT || role == ParamRole::BIAS)) {
+                    const uint32_t seed = UINT32_C(0x65000001) +
+                        index * UINT32_C(17) + static_cast<uint32_t>(role);
+                    fill_random(parameter->ptr, parameter->dtype,
+                                parameter->shape.size, seed);
+                }
+                hash = fixture_hash(hash, parameter->ptr,
+                    parameter->shape.size * parameter->getTypeSize());
+            }
             layer->setExecDomain(ExecutionDomain::ED_CPU_TEE);
+            ++index;
+        }
+        std::cout << "[model-fixture] version=1 parameters_fnv1a64="
+                  << std::hex << hash << std::dec << std::endl;
     }
 
 private:
@@ -154,6 +187,12 @@ ModelResult run_profile(const char* model_name, Graph& graph,
                         "representative model class count mismatch");
     const float* values = static_cast<const float*>(runtime_output.data.ptr);
     result.output.assign(values, values + runtime_output.data.shape.size);
+    std::cout << "[model-" << model_name << "] profile=" << profile_name
+              << " output_fnv1a64=" << std::hex
+              << fixture_hash(UINT64_C(14695981039346656037),
+                              result.output.data(),
+                              result.output.size() * sizeof(float))
+              << std::dec << std::endl;
     return result;
 }
 
@@ -166,6 +205,12 @@ void verify_model(const char* test_id, const char* model_name,
               << static_cast<double>(parameter_count * sizeof(float)) /
                      (1024.0 * 1024.0)
               << " input=1x3x64x64" << std::endl;
+    std::cout << "[model-" << test_id << "] input_fnv1a64=" << std::hex
+              << fixture_hash(UINT64_C(14695981039346656037),
+                              runtime_input.data.ptr,
+                              runtime_input.data.shape.size *
+                                  runtime_input.data.getTypeSize())
+              << std::dec << std::endl;
     const ModelResult reference = run_profile(
         test_id, graph, runtime_input,
         image::ModelImagePlanProfile::REFERENCE, "REFERENCE");

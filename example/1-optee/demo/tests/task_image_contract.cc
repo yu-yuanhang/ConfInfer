@@ -49,7 +49,7 @@ void inspect(Kernel::image::ModelImage& image)
 
     require_contract(model->plan_profile == CONFINFER_MODEL_IMAGE_PLAN_PARALLEL &&
                          model->exec_mode ==
-                             CONFINFER_MODEL_IMAGE_EXEC_TEE_PARALLEL_TRUSTSPAN,
+                             CONFINFER_MODEL_IMAGE_EXEC_TEE_PARALLEL,
                      "parallel Image has the wrong execution mode");
     require_contract(view.header->compute_count >=
                          view.header->execution_unit_count,
@@ -85,6 +85,22 @@ void inspect(Kernel::image::ModelImage& image)
                                  compute.tile[0] && compute.tile[1],
                              "Conv callback lacks a batch/group/N/M range");
             break;
+        case CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D:
+            require_contract(compute.range[0] && compute.tile[0],
+                             "elementwise callback lacks a finite 1D range");
+            break;
+        case CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_PACK_1D:
+            require_contract(compute.transform_id < view.header->transform_count &&
+                                 compute.range[0] && compute.range[1] &&
+                                 compute.range[2] && compute.tile[0],
+                             "MatMul pack callback lacks a finite range");
+            break;
+        case CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_3D:
+            require_contract(compute.range[0] && compute.range[1] &&
+                                 compute.range[2] && compute.tile[0] &&
+                                 compute.tile[1],
+                             "MatMul callback lacks a batch/N/M range");
+            break;
         case CONFINFER_MODEL_IMAGE_COMPUTE_REFERENCE:
             break;
         default:
@@ -92,7 +108,7 @@ void inspect(Kernel::image::ModelImage& image)
         }
     }
     require_contract(nchw && indirection && conv && linear,
-                     "fixture does not cover all optimized compute phases");
+                     "fixture does not cover its expected compute phases");
     std::cout << "[compute-v21] REE range/tile inspection passed" << std::endl;
 }
 

@@ -3,7 +3,6 @@
 
 #include <backend/confinfer_ta_backend_common.h>
 
-/* XNNPACK src/tables/exp2minus-k-over-64.c, commit 3a490679. */
 static const uint32_t exp2minus_k_over_64[64] = {
     0x3F800000, 0x3F7F64D2, 0x3F7ECD87, 0x3F7E3A29, 0x3F7DAAC3, 0x3F7D1F62, 0x3F7C980F, 0x3F7C14D5,
     0x3F7B95C2, 0x3F7B1ADF, 0x3F7AA43A, 0x3F7A31DC, 0x3F79C3D3, 0x3F795A2B, 0x3F78F4F0, 0x3F78942D,
@@ -15,7 +14,6 @@ static const uint32_t exp2minus_k_over_64[64] = {
     0x3F7AC0C7, 0x3F7B4F30, 0x3F7BE4BA, 0x3F7C8177, 0x3F7D257D, 0x3F7DD0DF, 0x3F7E83B3, 0x3F7F3E0C,
 };
 
-/* XNNPACK src/tables/exp2-k-over-64.c, commit 3a490679. */
 static const float exp2_k_over_64[64] = {
     0x1.000000p+0f, 0x1.02C9A4p+0f, 0x1.059B0Ep+0f, 0x1.087452p+0f,
     0x1.0B5586p+0f, 0x1.0E3EC4p+0f, 0x1.11301Ep+0f, 0x1.1429AAp+0f,

@@ -25,7 +25,7 @@ public:
     /* worker_count includes controller slot 0. */
     bool start(uint32_t worker_count);
     bool attach(confinfer_model_id_t model_id, uint32_t region_handle,
-                uint32_t image_size);
+                uint32_t image_size, uint32_t region_flags = 0);
     bool detach(bool strict);
     bool dispatchInvocation(uint32_t extra_slot,
                             const confinfer_parallel_worker_req_t& request);

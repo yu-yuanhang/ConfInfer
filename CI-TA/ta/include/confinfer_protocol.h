@@ -30,24 +30,13 @@ enum confinfer_command_id {
     CONFINFER_CMD_EXEC_PARTITION_RUN = 0x22,
     CONFINFER_CMD_EXEC_PARTITION_OUTPUT_CHUNK = 0x23,
     CONFINFER_CMD_EXEC_PARTITION_END = 0x24,
-    /* 阶段 5.0：验证固定 VA 共享 TrustSpan region 生命周期的 probe 命令。 */
-    CONFINFER_CMD_PARALLEL_PLATFORM_CREATE = 0x30,
-    CONFINFER_CMD_PARALLEL_PLATFORM_ATTACH = 0x31,
-    CONFINFER_CMD_PARALLEL_PLATFORM_DETACH = 0x32,
-    CONFINFER_CMD_PARALLEL_PLATFORM_RELEASE = 0x33,
-    CONFINFER_CMD_PARALLEL_PLATFORM_SPIN = 0x34,
-    CONFINFER_CMD_PARALLEL_PLATFORM_PANIC = 0x35,
-    CONFINFER_CMD_PARALLEL_PLATFORM_STATUS = 0x36,
-    CONFINFER_CMD_PARALLEL_PLATFORM_CHECK_WINDOW = 0x37,
-    CONFINFER_CMD_PARALLEL_PLATFORM_EXCHANGE = 0x38,
-    CONFINFER_CMD_PARALLEL_PLATFORM_FREEZE_LAYOUT = 0x39,
     CONFINFER_CMD_ATTACH_MODEL = 0x43,
     CONFINFER_CMD_DETACH_MODEL = 0x44,
     CONFINFER_CMD_PARALLEL_CAPABILITY = 0x45,
     CONFINFER_CMD_PARALLEL_EXECUTE = 0x46,
     CONFINFER_CMD_PARALLEL_WORKER = 0x47,
-    CONFINFER_CMD_DEBUG_INC_VALUE = 0x100,
-    CONFINFER_CMD_DEBUG_DEC_VALUE = 0x101,
+    /* Standard GP shared-memory transport used when TrustSpan is disabled. */
+    CONFINFER_CMD_PREPARE_MODEL_IMAGE_SHARED = 0x48,
 };
 
 enum confinfer_status_code {
@@ -111,6 +100,7 @@ enum confinfer_layer_type_id {
     CONFINFER_LAYER_ADD = 18,
     CONFINFER_LAYER_MUL = 19,
     CONFINFER_LAYER_CONCAT = 20,
+    CONFINFER_LAYER_GELU = 21,
 };
 
 typedef struct {
@@ -176,11 +166,12 @@ typedef struct {
     confinfer_model_id_t model_id;
     uint32_t loaded_image_size;
     uint32_t flags;
-    /* Opaque Span capability returned only for a TrustSpan model. */
+    /* Opaque fixed-VA shared Image capability. */
     uint32_t region_handle;
 } confinfer_prepare_model_image_rsp_t;
 
 #define CONFINFER_PREPARE_MODEL_IMAGE_RSP_FLAG_REGION_RELEASED (1U << 0)
+#define CONFINFER_REGION_FLAG_SHMEM (1U << 1)
 
 typedef struct {
     uint32_t version;
@@ -369,44 +360,5 @@ typedef struct {
     uint32_t invocation_state;
     uint32_t worker_slot;
 } confinfer_parallel_worker_rsp_t;
-
-/*
- * 平台生命周期刻意与 ModelImage 的归属关系分离。
- * 只有 CREATE 接收物理地址；ATTACH 只接收 region handle，
- * 因此 worker 不能自行选择物理页或虚拟地址。
- */
-typedef struct {
-    uint32_t version;
-    uint32_t flags;
-    uint64_t phys_addr;
-    uint64_t region_size;
-} confinfer_parallel_platform_create_req_t;
-
-typedef struct {
-    uint32_t version;
-    uint32_t region_handle;
-} confinfer_parallel_platform_handle_req_t;
-
-/* Capacity probe only: exercise the production Span PTA two-span freeze. */
-typedef struct {
-    uint32_t version;
-    uint32_t region_handle;
-    uint64_t static_span_size;
-    uint64_t runtime_span_offset;
-    uint64_t runtime_span_size;
-} confinfer_parallel_platform_freeze_req_t;
-
-typedef struct {
-    uint32_t version;
-    uint32_t status;
-    uint32_t region_handle;
-    uint32_t reserved0;
-    uint64_t shared_va;
-    uint64_t mapped_size;
-} confinfer_parallel_platform_rsp_t;
-
-/* 平台 probe 只读写 region 首页；阶段 5.6 可验证更大的连续 region。 */
-#define CONFINFER_PLATFORM_PAGE_BYTES 4096U
-#define CONFINFER_PLATFORM_MAX_REGION_BYTES (UINT64_C(128) * 1024U * 1024U)
 
 #endif

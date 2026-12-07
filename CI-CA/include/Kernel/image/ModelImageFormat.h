@@ -9,6 +9,7 @@ namespace image {
 enum class ModelImageExecMode : uint32_t {
     TEE_SINGLE = CONFINFER_MODEL_IMAGE_EXEC_TEE_SINGLE,
     TEE_PARALLEL = CONFINFER_MODEL_IMAGE_EXEC_TEE_PARALLEL,
+    /* Legacy explicit-build input only; the default builder never emits it. */
     TEE_PARALLEL_TRUSTSPAN = CONFINFER_MODEL_IMAGE_EXEC_TEE_PARALLEL_TRUSTSPAN,
 };
 

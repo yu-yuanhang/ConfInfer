@@ -10,6 +10,7 @@ namespace Kernel::bridges {
 
 class ParallelWorkerPool::Slot {
 public:
+    Slot() = default;
     ~Slot() { stop(); }
 
     bool start()
@@ -21,13 +22,13 @@ public:
     }
 
     bool attach(confinfer_model_id_t model_id, uint32_t region_handle,
-                uint32_t image_size)
+                uint32_t image_size, uint32_t region_flags)
     {
         {
             std::lock_guard lock(_mutex);
             if (!_started || _attached || !region_handle || !image_size) return false;
             _lease = { CONFINFER_PROTOCOL_VERSION, model_id, region_handle,
-                       image_size, 0 };
+                       image_size, region_flags };
         }
         return submit(Command::ATTACH);
     }
@@ -145,8 +146,10 @@ private:
             if (command == Command::ATTACH || command == Command::DETACH) {
                 confinfer_model_lease_rsp_t response{};
                 const TEEC_Result result = command == Command::ATTACH ?
-                    confinfer_teec_attach_model(&_client, &lease, &response, &origin) :
-                    confinfer_teec_detach_model(&_client, &lease, &response, &origin);
+                    confinfer_teec_attach_model(
+                        &_client, &lease, &response, &origin) :
+                    confinfer_teec_detach_model(
+                        &_client, &lease, &response, &origin);
                 ok = result == TEEC_SUCCESS &&
                     response.version == CONFINFER_PROTOCOL_VERSION &&
                     response.status == CONFINFER_STATUS_OK &&
@@ -226,12 +229,14 @@ bool ParallelWorkerPool::start(uint32_t worker_count)
 }
 
 bool ParallelWorkerPool::attach(confinfer_model_id_t model_id,
-                                uint32_t region_handle, uint32_t image_size)
+                                uint32_t region_handle, uint32_t image_size,
+                                uint32_t region_flags)
 {
     if (!ready() || _attached) return false;
     size_t attached = 0;
     for (; attached < _slots.size(); ++attached) {
-        if (!_slots[attached]->attach(model_id, region_handle, image_size)) break;
+        if (!_slots[attached]->attach(model_id, region_handle, image_size,
+                                      region_flags)) break;
     }
     if (attached != _slots.size()) {
         while (attached) (void)_slots[--attached]->detach(false);

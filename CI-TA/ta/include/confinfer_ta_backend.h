@@ -32,7 +32,4 @@ TEE_Result ta_backend_execute_compute_tile(
     const ta_backend_t *backend, ta_model_t *model, ta_partition_t *partition,
     uint32_t compute_index, uint32_t tile_index);
 
-TEE_Result ta_backend_execute_layer(const ta_backend_t *backend,
-                                    ta_layer_exec_ctx_t *ctx);
-
 #endif

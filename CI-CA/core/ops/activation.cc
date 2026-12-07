@@ -6,6 +6,7 @@ namespace core {
 UnaryOp_L::~UnaryOp_L() {}
 ReLU::~ReLU() {}
 Sigmoid::~Sigmoid() {}
+GELU::~GELU() {}
 Dropout::~Dropout() {}
 Softmax_L::~Softmax_L() {}
 Softmax::~Softmax() {}
@@ -98,6 +99,19 @@ Sigmoid::Sigmoid(BOOL inplace):
 Layer &Sigmoid::operator()(Value_t &value) {
     EXIT_ERROR_CHECK_EQ(true, _inplace, "Sigmoid inplace=true is unsupported");
     Layer *l = (Layer *) new(std::nothrow) UnaryOp_L(LayerType::SIGMOID, this);
+    EXIT_ERROR_CHECK_EQ(l, nullptr, "(new) heap allocation failed");
+    dealParams(l);
+    _layers.push_back(l);
+    return l->link(value);
+}
+
+GELU::GELU(BOOL inplace):
+    OpSignature(LayerType::GELU),
+    _inplace(inplace) {}
+
+Layer &GELU::operator()(Value_t &value) {
+    EXIT_ERROR_CHECK_EQ(true, _inplace, "GELU inplace=true is unsupported");
+    Layer *l = (Layer *) new(std::nothrow) UnaryOp_L(LayerType::GELU, this);
     EXIT_ERROR_CHECK_EQ(l, nullptr, "(new) heap allocation failed");
     dealParams(l);
     _layers.push_back(l);

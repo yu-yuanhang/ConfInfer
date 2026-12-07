@@ -28,6 +28,10 @@ srcs-y += backend/packed/op_matmul_packed_neon.c
 srcs-y += backend/packed/op_convolution_packed_neon.c
 srcs-y += backend/packed/f32_igemm_4x8_aarch64_neonfma_cortex_a75_prfm.S
 srcs-y += backend/packed/op_activation_neon.c
+srcs-y += backend/packed/op_gelu_neon.c
+# Keep the XNNPACK scalar rational reference unfused and unvectorized.
+# Explicit NEON FMA intrinsics in the optimized kernel are unaffected.
+cflags-backend/packed/op_gelu_neon.c-y += -ffp-contract=off -fno-tree-vectorize
 srcs-y += backend/packed/op_binary_neon.c
 srcs-y += backend/packed/op_normalization_neon.c
 srcs-y += backend/packed/op_pool_range.c
@@ -37,13 +41,12 @@ srcs-y += backend/reference/op_reshape.c
 srcs-y += confinfer_ta_commands.c
 srcs-y += confinfer_ta_parallel.c
 srcs-y += confinfer_ta_model_lease.c
-srcs-y += confinfer_ta_platform.c
 srcs-y += confinfer_ta_span_client.c
+srcs-y += confinfer_ta_shmem_client.c
+srcs-y += confinfer_ta_image_region.c
 srcs-y += confinfer_ta_runtime.c
 srcs-y += runtime/confinfer_ta_runtime_prepare.c
 srcs-y += runtime/confinfer_ta_runtime_io.c
 srcs-y += runtime/confinfer_ta_runtime_setup.c
 srcs-y += confinfer_ta_timer.c
 
-# To remove a certain compiler flag, add a line like this
-#cflags-template_ta.c-y += -Wno-strict-prototypes

@@ -5,101 +5,6 @@
 
 #include <confinfer_protocol.h>
 
-/*
- * ModelImage 是 REE -> TEE 之间传递“TEE 子模型”的统一连续镜像格式。
- *
- * 这份格式的目标不是表达完整训练框架语义，而是表达：
- * 1. 当前模型里需要交给 TEE 的所有 partition
- * 2. 每个 partition 的 layer/value/param 引用关系
- * 3. 参数数据在整份镜像中的连续存放方式
- * 4. partition 内运行时 value buffer 的预留布局
- *
- * 当前设计的核心思想：
- * - REE 侧先把模型结构信息和参数信息打包成一块连续的 image
- * - TEE 侧拿到 image 后，以“偏移 + 视图”的方式解析
- * - 运行时语义对象可以存在，但尽量不要再复制静态结构和参数数据
- * - 默认 bridge 下如果共享内存不足，允许按 chunk 逐步传输；
- *   但 chunk 只是传输手段，不改变 image 本身的逻辑布局
- *
- * minor version 17 起，所有 profile 统一使用两个页级 span；当前 minor
- * version 21 使用 execution unit、ordered compute range、tile shape 和
- * 固定 kernel config，不再携带 task DAG：
- *
- * model image
- * +--------------------------------------------------------------+
- * | confinfer_model_image_header_t                               |
- * +--------------------------------------------------------------+
- * | partition table : confinfer_model_image_partition_entry_t[]  |
- * +--------------------------------------------------------------+
- * | param desc table : confinfer_model_image_param_desc_t[]      |
- * +--------------------------------------------------------------+
- * | partition static blob #0 / #1 / ...                          |
- * +--------------------------------------------------------------+
- * | contiguous raw/packed param data area                        |
- * +--------------------------------------------------------------+
- * | page padding                                                 |
- * +==============================================================+
- * | partition runtime slice #0 / #1 / ...                        |
- * +--------------------------------------------------------------+
- * | PARALLEL_CONTROL（所有 profile 预留，末尾页对齐 region）    |
- * +--------------------------------------------------------------+
- *
- * 其中：
- * - 顶层 header 描述整份 image 以及 static/runtime 页边界
- * - partition table 分别给出 partition_id -> static/runtime 切片
- * - param desc table 描述全局参数元数据
- * - param data area 顺序保存所有参数字节
- *
- * 每个 partition 的 static blob 是独立的线性只读布局：
- *
- * partition static blob
- * +--------------------------------------------------------------+
- * | confinfer_partition_image_header_t                           |
- * +--------------------------------------------------------------+
- * | layer desc table : confinfer_model_image_layer_desc_t[]      |
- * +--------------------------------------------------------------+
- * | value desc table : confinfer_model_image_value_desc_t[]      |
- * +--------------------------------------------------------------+
- * | layer io table : confinfer_model_image_layer_io_t[]          |
- * +--------------------------------------------------------------+
- * | input refs : confinfer_model_image_value_ref_t[]             |
- * +--------------------------------------------------------------+
- * | output refs : confinfer_model_image_value_ref_t[]            |
- * +--------------------------------------------------------------+
- * | param refs : confinfer_model_image_param_ref_t[]             |
- * +--------------------------------------------------------------+
- * | execution unit / region / transform / compute / kernel tables|
- * +--------------------------------------------------------------+
- * | attr blob                                                    |
- * +--------------------------------------------------------------+
- * 当前语义边界是：
- * - static span 保存顶层表、partition 静态表、attr 和 raw/packed 参数
- * - runtime span 保存各 partition 的 value、workspace、NHWC、indirection、
- *   zero，以及并行阶段使用的控制区
- * - 两段不共享物理页；TrustSpan controller 完成 packing 后将 static 降为只读
- *
- * 也就是说，当前实现里：
- * - param 数据来自 model image 顶层参数区
- * - value 的 data.ptr 指向 partition 对应的 runtime slice
- * - layer 的 input/output/param 关系通过 ref table 建立
- *
- * 因此 TEE 在解析 image 时，主要做的是：
- * - 校验各 offset / size 是否合法
- * - 建立 ta_model / ta_partition / ta_layer / ta_value / ta_param 这些语义对象
- * - 让这些对象尽量“指向 image”，而不是把 image 内容拆成多份复制
- *
- * 这个头文件只负责“镜像格式定义”。
- * 它不负责：
- * - CA/TA 命令调用协议
- * - bridge 传输策略
- * - TEE 运行时对象实现
- *
- * 这三者分别属于：
- * - confinfer_protocol.h
- * - bridge / host 层
- * - confinfer_ta_runtime.h / .c
- */
-
 #define CONFINFER_MODEL_IMAGE_MAGIC UINT32_C(0x43494d47)
 #define CONFINFER_MODEL_IMAGE_VERSION_MAJOR UINT16_C(1)
 #define CONFINFER_MODEL_IMAGE_VERSION_MINOR UINT16_C(29)
@@ -173,6 +78,8 @@ enum confinfer_model_image_kernel_id {
     /* Fixed Conv -> ReLU fusion: clamp accumulators to [0, +inf) in-kernel. */
     CONFINFER_MODEL_IMAGE_KERNEL_CONV2D_RELU_FP32_INDIRECTION_IGEMM = 22,
     CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_RELU_FP32_9P8C_NEONFMA = 23,
+    /* XNNPACK AArch64 standard GELU, rational 12/10, u8. */
+    CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8 = 24,
 };
 
 /* kernel config 记录可信实现编译时依赖的最小 ISA 集合。 */

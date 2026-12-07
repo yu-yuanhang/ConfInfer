@@ -26,6 +26,10 @@ void bind_cpu_exec(Layer* layer, LayerType type) {
             cpu::prepare_sigmoid(layer);
             layer->setExec(cpu::execute_sigmoid);
             break;
+        case LayerType::GELU:
+            cpu::prepare_gelu(layer);
+            layer->setExec(cpu::execute_gelu);
+            break;
         case LayerType::DROPOUT:
             cpu::prepare_dropout(layer);
             layer->setExec(cpu::execute_dropout);

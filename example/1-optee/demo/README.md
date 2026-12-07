@@ -8,7 +8,7 @@
 - 通过 `ENABLE_TEE_BRIDGE=1` 自动挂载 TEE bridge
 - 生成可放入 rootfs 的可执行文件
 
-当前测试程序包含基础网络测试、Conv2d oracle 测试和阶段 5.0 平台测试。
+当前测试程序包含推理数值、模型契约和端到端性能测试。
 现场运行时只需要输入数字参数：
 
 ```text
@@ -16,34 +16,31 @@
 22  Conv2d reference/dynamic data 数值 oracle 测试
 33  Conv2d 几何参数篡改拒绝测试
 44  连续 Conv2d 的 NHWC 中间数据复用测试
-55  阶段 5.0 TrustSpan 平台生命周期测试
-66  controller/worker 并发销毁回收测试
 77  ModelImage v1.21 两段布局与 FREEZE_LAYOUT 回归
 88  ModelImage v1.21 compute range/tile 与 TEE 拒绝测试
 99  Linear/Linear+ReLU compute-range 顺序数值测试
 111 Conv SETUP/IGEMM compute-range 顺序数值测试
 122 TEE-resident range/tile 双 slot 数值测试
 133 阶段 5.5.3 并行 Linear/Conv/setup/NHWC 数值回归
-144 阶段 5.6 8/32/64/96/128 MiB 连续 ModelImage 容量回归
 155 阶段 5.7 可配置 1/2/4 execution slots 数值与调度基线
 166 当前已实现算子的综合模型 REFERENCE/DYNAMIC_DATA/PARALLEL 回归
 177 阶段 6.0 约 103 万参数中型模型与 1/2/4 slots 性能基线
+001 VGG-Tiny 代表性端到端模型
+002 MobileNetV1-S 代表性端到端模型
+003 ResNet18-S 代表性端到端模型
+004 DenseNet121-S 代表性端到端模型
 ```
+
+压力实验已迁出推理 demo。原 `55/66/144/188/199` 合成平台入口退出正式 CI-TA ABI；
+TA 不再提供忙等、主动 panic、试探映射或内存压力读写命令。
+独立实验见 `CI/TrustSpan/tests/tzasc_stress/README.md`，不链接 libConfInfer。
+生产 Span 生命周期的错误路径仍由 `CI/TrustSpan/tests/run_lifecycle_tests.sh` 检查。
 
 ModelImage 当前格式为 `1.21`，所有 profile 都使用页分离的 static/runtime 两段布局。动态 profile
 使用带 `kind/transform_id`、完整 compute domain 和 tile shape 的 compute-range descriptor。
 阶段 5.1/5.2 最终二进制已经在 FVP 中通过 `77`、`88`、`99`、`111` 以及回归入口
-`11`、`22`、`33`、`44`；关闭已知不稳定的 `concurrent_destroy` 后，阶段 5.0 入口 `55`
-也已通过。
-TrustSpan prepare 成功时 secure log
-应出现 `froze shared layout`，用于确认 static 已在 packing 后降为只读。`55`/`66` 仍是阶段 5.0
-平台 probe，不构造 ModelImage，也不验证新的两段 Image 布局。
-
-`144` 使用独立的容量 lifecycle probe。每个大小先通过 coherent DMA/CMA 分配并在 REE 映射中
-触碰首尾页，解除 REE 映射后再执行 secure create/protect、等分的 page-aligned static/runtime
-freeze、worker attach/detach、release/unprotect/free。128 MiB 会重复执行一次，并检查超过
-128 MiB、非页对齐 region 和错误两段总量均被拒绝。最终出现
-`[capacity] stage 5.6 capacity baseline passed` 才表示本轮容量矩阵通过。
+`11`、`22`、`33`、`44`。TrustSpan prepare 成功时 secure log 应出现
+`froze shared layout`，用于确认 static 已在 packing 后降为只读。
 
 `88` 验证 v1.21 compute-range 契约。Conv 的 NCHW-to-NHWC、indirection 和计算分别形成有序
 compute phase；TEE prepare 验证 domain、tile shape、execution unit 归属和 runtime region 范围，
@@ -112,3 +109,18 @@ make -C CI/ConfInfer/example/1-optee/demo
 - 性能测试前除检查源码和时间戳外，还必须用分区数、kernel/layout 日志、Image 结构或产物反汇编
   确认新增机制已经实际命中；未命中的批次不得作为 After 数据。
 - 由于 `CI/ConfInfer/example/1-optee/demo` 在当前环境下映射到外部源码目录，实际编译产物放在仓库根目录的 `.codex_build/1-optee-demo/`
+
+
+### 190：TrustSpan Gatekeeper 基本交接验证（2026-11-23）
+
+`./confinfer_demo 190` 使用已有独立 `tzasc_stress` TA，完成 4 KiB、3 轮接管/可信读写/归还。
+不创建模型，不向 CI-TA 添加命令。需要已部署独立 TA 和 TrustSpan 分配驱动。
+此前压力测试迁出说明仍适用；190 是本轮用户指定新增的基本验证入口，不恢复旧压力命令。
+主机软件顺序 oracle：从 FVP 根目录运行 `python3 CI/ConfInfer/example/1-optee/demo/validation/check_gate.py`。
+原始记录与限制见 `CI/TrustSpan/权限切换问题验证/01_源码更新与首轮闭门验证.md`。
+REE 的 passed 只验证调用与数据，必须结合本轮 BL31 gate 日志确认新分支实际命中。
+
+
+190 后续验证已改为全区域逐字核对和 TEE 归还前清零，详见
+`CI/TrustSpan/权限切换问题验证/02_可信读写与归还前清除验证.md`。
+独立测试 TA 必须与 demo 同步部署；旧 TA 没有命令 3，将明确返回不支持。

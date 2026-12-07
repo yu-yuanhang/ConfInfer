@@ -5,6 +5,7 @@
 #include <linear.h>
 #include <reshape.h>
 #include <cstring>
+#include <cmath>
 
 namespace Kernel {
 namespace backend {
@@ -143,6 +144,25 @@ void execute_sigmoid(core::Layer *layer, core::ExecContext_t *ctx) {
     math::sigmoid_fp32(static_cast<const FLOAT*>(input.data.ptr),
                        static_cast<FLOAT*>(output.data.ptr),
                        input.data.shape.size);
+}
+
+void prepare_gelu(core::Layer *layer) {
+    auto* gelu = checked_layer<core::UnaryOp_L>(layer, "GELU");
+    EXIT_ERROR_CHECK_EQ(nullptr, gelu->output().data.ptr, "GELU output ptr is nullptr");
+}
+
+void execute_gelu(core::Layer *layer, core::ExecContext_t *ctx) {
+    (void)ctx;
+    auto* gelu = layer->impl<core::UnaryOp_L>();
+    core::Value_t& input = gelu->input(0);
+    core::Value_t& output = gelu->output();
+    EXIT_ERROR_CHECK_EQ(nullptr, input.data.ptr, "GELU input ptr is nullptr");
+    const auto* src = static_cast<const FLOAT*>(input.data.ptr);
+    auto* dst = static_cast<FLOAT*>(output.data.ptr);
+    for (UINT i = 0; i < input.data.shape.size; ++i) {
+        const double x = src[i];
+        dst[i] = static_cast<FLOAT>(0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0))));
+    }
 }
 
 void prepare_dropout(core::Layer *layer) {
