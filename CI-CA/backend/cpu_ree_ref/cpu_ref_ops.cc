@@ -1,3 +1,4 @@
+#include <cstring>
 #include "cpu_ref_ops.h"
 #include "ref_kernels.h"
 
@@ -141,14 +142,66 @@ void execute_dropout(core::Layer *layer, core::ExecContext_t *ctx) {
                    input.data.shape.size * input.data.getTypeSize());
 }
 
+void prepare_slice(core::Layer *layer) {
+    EXIT_ERROR_CHECK_EQ(nullptr, layer->output().data.ptr, "Slice output missing");
+}
+void execute_slice(core::Layer *layer, core::ExecContext_t *ctx) {
+    (void)ctx;
+    const auto* op = dynamic_cast<const core::Slice_L*>(layer);
+    EXIT_ERROR_CHECK_EQ(nullptr, op, "Slice type mismatch");
+    const auto& input = layer->input(0);
+    auto& output = layer->output();
+    const auto* src = static_cast<const char*>(input.data.ptr);
+    auto* dst = static_cast<char*>(output.data.ptr);
+    UINT stride[PARAM_MAX_DIMS] = {0};
+    UINT step = 1;
+    for (UINT d = input.data.shape.ndim; d-- > 0;) {
+        stride[d] = step; step *= input.data.shape.dims[d];
+    }
+    for (UINT i = 0; i < output.data.shape.size; ++i) {
+        UINT remaining = i, offset = 0;
+        for (UINT d = output.data.shape.ndim; d-- > 0;) {
+            offset += (remaining % output.data.shape.dims[d] + op->offsets()[d]) * stride[d];
+            remaining /= output.data.shape.dims[d];
+        }
+        std::memcpy(dst + i * sizeof(float), src + offset * sizeof(float), sizeof(float));
+    }
+}
+
+void prepare_transpose(core::Layer *layer) {
+    EXIT_ERROR_CHECK_EQ(nullptr, layer->output().data.ptr, "Transpose output missing");
+}
+void execute_transpose(core::Layer *layer, core::ExecContext_t *ctx) {
+    (void)ctx;
+    const auto* op = dynamic_cast<const core::Transpose_L*>(layer);
+    EXIT_ERROR_CHECK_EQ(nullptr, op, "Transpose type mismatch");
+    const auto& input = layer->input(0);
+    auto& output = layer->output();
+    const auto* src = static_cast<const char*>(input.data.ptr);
+    auto* dst = static_cast<char*>(output.data.ptr);
+    UINT stride[PARAM_MAX_DIMS] = {0};
+    UINT step = 1;
+    for (UINT d = input.data.shape.ndim; d-- > 0;) {
+        stride[d] = step; step *= input.data.shape.dims[d];
+    }
+    for (UINT i = 0; i < output.data.shape.size; ++i) {
+        UINT remaining = i, offset = 0;
+        for (UINT d = output.data.shape.ndim; d-- > 0;) {
+            offset += (remaining % output.data.shape.dims[d]) * stride[op->permutation()[d]];
+            remaining /= output.data.shape.dims[d];
+        }
+        std::memcpy(dst + i * sizeof(float), src + offset * sizeof(float), sizeof(float));
+    }
+}
+
 void prepare_flatten(core::Layer *layer) {
-    auto* flatten = checked_layer<core::Flatten_L>(layer, "Flatten");
+    auto* flatten = layer;
     require_ready_output(flatten->output(), "Flatten output");
 }
 
 void execute_flatten(core::Layer *layer, core::ExecContext_t *ctx) {
     (void)ctx;
-    auto* flatten = layer->impl<core::Flatten_L>();
+    auto* flatten = layer;
     core::Value_t& input = flatten->input(0);
     core::Value_t& output = flatten->output();
     require_runtime_input(input, "Flatten input");

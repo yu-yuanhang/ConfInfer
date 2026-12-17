@@ -101,7 +101,8 @@ public:
                             ModelImagePlanProfile profile,
                             const std::vector<ModelImageParamDesc>& param_descs,
                             uint32_t model_param_data_size,
-                            uint32_t execution_slot_count = 1) const;
+                            uint32_t execution_slot_count = 1,
+                            const std::vector<ModelImageParameterView>& views = {}) const;
 };
 
 } // namespace image

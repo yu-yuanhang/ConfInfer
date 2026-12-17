@@ -1,4 +1,5 @@
 #include <tee_internal_api.h>
+#include <confinfer_concat_param.h>
 
 #include <backend/confinfer_ta_backend_common.h>
 #include <backend/confinfer_ta_backend_ops.h>
@@ -142,16 +143,22 @@ TEE_Result ta_execute_mul_fp32(ta_layer_exec_ctx_t *ctx)
     if (lhs->data.dtype != CONFINFER_DTYPE_FP32 ||
         rhs->data.dtype != CONFINFER_DTYPE_FP32 ||
         output->data.dtype != CONFINFER_DTYPE_FP32 ||
-        lhs->data.shape.elem_count != rhs->data.shape.elem_count ||
-        lhs->data.shape.elem_count != output->data.shape.elem_count) {
+        (lhs->data.shape.elem_count != 1U &&
+         lhs->data.shape.elem_count != output->data.shape.elem_count) ||
+        (rhs->data.shape.elem_count != 1U &&
+         rhs->data.shape.elem_count != output->data.shape.elem_count)) {
         return TEE_ERROR_NOT_SUPPORTED;
     }
 
     a = (float *)lhs->data.ptr;
     b = (float *)rhs->data.ptr;
     dst = (float *)output->data.ptr;
-    for (i = 0; i < lhs->data.shape.elem_count; ++i) {
-        dst[i] = a[i] * b[i];
+    if (lhs->data.shape.elem_count == rhs->data.shape.elem_count) {
+        for (i = 0; i < lhs->data.shape.elem_count; ++i) dst[i] = a[i] * b[i];
+    } else {
+        const float *vector = lhs->data.shape.elem_count == 1U ? b : a;
+        const float scalar = lhs->data.shape.elem_count == 1U ? a[0] : b[0];
+        for (i = 0; i < output->data.shape.elem_count; ++i) dst[i] = vector[i] * scalar;
     }
     return TEE_SUCCESS;
 }
@@ -344,4 +351,35 @@ TEE_Result ta_execute_concat_x32_copy_nc_range(ta_layer_exec_ctx_t *ctx,
     }
     return axis_offset == output->data.shape.dims[(uint32_t)axis] ?
         TEE_SUCCESS : TEE_ERROR_BAD_PARAMETERS;
+}
+
+static bool concat_param_buffers_disjoint(const ta_data_t *a, const ta_data_t *b)
+{
+    return (uintptr_t)a->ptr + a->byte_size <= (uintptr_t)b->ptr ||
+           (uintptr_t)b->ptr + b->byte_size <= (uintptr_t)a->ptr;
+}
+TEE_Result ta_execute_concat_param_range(ta_layer_exec_ctx_t *ctx, uint32_t begin, uint32_t count)
+{
+    if (TEE_SUCCESS != ta_backend_require_layer_io(ctx, 1, 1)) return TEE_ERROR_BAD_PARAMETERS;
+    const confinfer_concat_param_attr_t *attr = ta_backend_attr(ctx, sizeof(*attr));
+    ta_value_t *input = ta_backend_input(ctx, 0), *output = ta_backend_output(ctx, 0);
+    ta_param_t *param = ta_backend_param_by_role(ctx, CONFINFER_PARAM_ROLE_WEIGHT);
+    if (!attr || attr->parameter_first > 1 || !input || !output || !param) return TEE_ERROR_BAD_PARAMETERS;
+    const ta_data_t *a = &input->data, *p = &param->data, *y = &output->data;
+    confinfer_concat_param_plan_t plan;
+    if (!a->ptr || !p->ptr || !y->ptr || a->dtype != CONFINFER_DTYPE_FP32 ||
+        p->dtype != CONFINFER_DTYPE_FP32 || y->dtype != CONFINFER_DTYPE_FP32 ||
+        a->shape.ndim != p->shape.ndim || a->shape.ndim != y->shape.ndim ||
+        !confinfer_plan_concat_param(a->shape.ndim,a->shape.dims,p->shape.dims,attr->axis,&plan) ||
+        a->shape.elem_count != plan.input_count || p->shape.elem_count != plan.parameter_count ||
+        y->shape.elem_count != plan.output_count || a->byte_size != plan.input_count*4 ||
+        p->byte_size != plan.parameter_count*4 || y->byte_size != plan.output_count*4 ||
+        !concat_param_buffers_disjoint(a,y) || !concat_param_buffers_disjoint(p,y)) return TEE_ERROR_BAD_PARAMETERS;
+    for (uint32_t d = 0; d < a->shape.ndim; ++d)
+        if (y->shape.dims[d] != a->shape.dims[d] + (d == plan.axis ? p->shape.dims[d] : 0))
+            return TEE_ERROR_BAD_PARAMETERS;
+    if (count == UINT32_MAX) { begin = 0; count = plan.tasks; }
+    if (!count || begin >= plan.tasks || count > plan.tasks-begin) return TEE_ERROR_BAD_PARAMETERS;
+    confinfer_copy_concat_param(&plan, attr->parameter_first != 0,a->ptr,p->ptr,y->ptr,begin,count);
+    return TEE_SUCCESS;
 }

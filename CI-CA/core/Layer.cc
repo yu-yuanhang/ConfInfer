@@ -233,6 +233,14 @@ OpSignature &OpSignature::useLocal(bool enable) {
     return setExecDomain(enable ? ExecutionDomain::ED_CPU_REE : ExecutionDomain::ED_DEFAULT);
 }
 
+bool OpSignature::shareParameter(ParamRole role, const Layer &source) {
+    if (!_layers.empty() || _params || !source._params) return false;
+    auto it = source._params->params.find(role);
+    if (it == source._params->params.end()) return false;
+    _parameterBindings[role] = it->second;
+    return true;
+}
+
 void OpSignature::dealParams(Layer *l) {
     EXIT_ERROR_CHECK_EQ(nullptr, l, "Layer *l == nullptr");
 
@@ -243,6 +251,20 @@ void OpSignature::dealParams(Layer *l) {
             Params *p = new(std::nothrow) Params();
             EXIT_ERROR_CHECK_EQ(nullptr, p, "new Params failed");
             l->makeParams(p);
+            for (const auto &binding : _parameterBindings) {
+                const Data_t *target = p->get(binding.first);
+                const Data_t *source = binding.second->data.get();
+                EXIT_ERROR_CHECK_EQ(nullptr, target, "Shared parameter role is absent from target");
+                EXIT_ERROR_CHECK_NE(target->dtype, source->dtype, "Shared parameter dtype mismatch");
+                EXIT_ERROR_CHECK_NE(target->location, source->location, "Shared parameter location mismatch");
+                EXIT_ERROR_CHECK_NE(target->shape.ndim, source->shape.ndim, "Shared parameter rank mismatch");
+                EXIT_ERROR_CHECK_NE(target->shape.size, source->shape.size, "Shared parameter size mismatch");
+                for (UINT axis = 0; axis < target->shape.ndim; ++axis)
+                    EXIT_ERROR_CHECK_NE(target->shape.dims[axis], source->shape.dims[axis],
+                                        "Shared parameter dimension mismatch");
+                p->params[binding.first] = binding.second;
+            }
+            _parameterBindings.clear();
             _params = p;
         }
 

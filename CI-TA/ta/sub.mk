@@ -19,6 +19,15 @@ srcs-y += backend/confinfer_ta_math.c
 srcs-y += backend/reference/op_graph.c
 srcs-y += backend/reference/op_activation.c
 srcs-y += backend/reference/op_arithmetic.c
+srcs-y += backend/packed/op_embedding.c
+srcs-y += backend/packed/op_rotary.c
+srcs-y += backend/packed/op_sequence.c
+srcs-y += backend/packed/f32_argmax_neon.c
+srcs-y += backend/packed/op_causal_mask.c
+srcs-y += backend/packed/f32_mask_fill_neon.c
+srcs-y += backend/packed/f32_rope_neon.c
+cflags-backend/packed/op_rotary.c-y += -ffp-contract=off -fno-tree-vectorize
+cflags-backend/packed/f32_rope_neon.c-y += -ffp-contract=off
 srcs-y += backend/reference/op_convolution.c
 srcs-y += backend/reference/op_linear.c
 srcs-y += backend/packed/op_linear_packed_neon.c
@@ -38,6 +47,8 @@ srcs-y += backend/packed/op_pool_range.c
 srcs-y += backend/reference/op_normalization.c
 srcs-y += backend/reference/op_pool.c
 srcs-y += backend/reference/op_reshape.c
+srcs-y += backend/packed/op_transpose.c
+srcs-y += backend/packed/op_slice.c
 srcs-y += confinfer_ta_commands.c
 srcs-y += confinfer_ta_parallel.c
 srcs-y += confinfer_ta_model_lease.c
@@ -50,3 +61,10 @@ srcs-y += runtime/confinfer_ta_runtime_io.c
 srcs-y += runtime/confinfer_ta_runtime_setup.c
 srcs-y += confinfer_ta_timer.c
 
+
+srcs-y += backend/packed/op_tanh_neon.c
+cflags-backend/packed/op_tanh_neon.c-y += -ffp-contract=off -fno-tree-vectorize
+
+srcs-y += backend/packed/op_csr.c
+srcs-y += backend/packed/f32_spmm_neon.c
+cflags-backend/packed/op_csr.c-y += -ffp-contract=off

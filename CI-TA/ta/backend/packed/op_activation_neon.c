@@ -33,7 +33,7 @@ static const float exp2_k_over_64[64] = {
     0x1.EA4AFAp+0f, 0x1.EFA1BEp+0f, 0x1.F50766p+0f, 0x1.FA7C18p+0f,
 };
 
-static float32x4_t expminus_lut64_p2(float32x4_t x)
+static inline __attribute__((always_inline)) float32x4_t expminus_lut64_p2(float32x4_t x)
 {
     const float32x4_t magic_bias = vdupq_n_f32(0x1.800000p17f);
     float32x4_t n = vfmaq_n_f32(magic_bias, x, 0x1.715476p+0f);
@@ -116,6 +116,25 @@ TEE_Result ta_execute_softmax_fp32_neonfma_range(
 
         float32x4_t vsum = vdupq_n_f32(0.0f);
         c = 0;
+        const float32x4_t vmax = vdupq_n_f32(max_value);
+        for (; channels - c >= 16U; c += 16U) {
+            const float32x4_t v0 = expminus_lut64_p2(
+                vsubq_f32(vld1q_f32(x + c), vmax));
+            const float32x4_t v1 = expminus_lut64_p2(
+                vsubq_f32(vld1q_f32(x + c + 4U), vmax));
+            const float32x4_t v2 = expminus_lut64_p2(
+                vsubq_f32(vld1q_f32(x + c + 8U), vmax));
+            const float32x4_t v3 = expminus_lut64_p2(
+                vsubq_f32(vld1q_f32(x + c + 12U), vmax));
+            vst1q_f32(y + c, v0);
+            vst1q_f32(y + c + 4U, v1);
+            vst1q_f32(y + c + 8U, v2);
+            vst1q_f32(y + c + 12U, v3);
+            vsum = vaddq_f32(vsum, v0);
+            vsum = vaddq_f32(vsum, v1);
+            vsum = vaddq_f32(vsum, v2);
+            vsum = vaddq_f32(vsum, v3);
+        }
         for (; c + 4U <= channels; c += 4U) {
             const float32x4_t value = expminus_lut64_p2(
                 vsubq_f32(vld1q_f32(x + c), vdupq_n_f32(max_value)));

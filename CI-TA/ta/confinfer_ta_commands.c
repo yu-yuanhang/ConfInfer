@@ -9,7 +9,6 @@
 #include <confinfer_ta_span_client.h>
 
 #define CONFINFER_TA_MAX_STAGED_IMAGE_BYTES (2u * 1024u * 1024u)
-#define CONFINFER_TA_MAX_STAGED_EXEC_BYTES  (2u * 1024u * 1024u)
 
 static confinfer_ta_session_t *as_session(void *sess_ctx)
 {
@@ -655,8 +654,8 @@ TEE_Result confinfer_ta_exec_partition_begin(void *sess_ctx,
         req->version != CONFINFER_PROTOCOL_VERSION ||
         req->model_id == CONFINFER_INVALID_MODEL_ID ||
         req->partition_id == CONFINFER_INVALID_PARTITION_ID ||
-        req->total_input_bytes > CONFINFER_TA_MAX_STAGED_EXEC_BYTES ||
-        req->total_output_bytes > CONFINFER_TA_MAX_STAGED_EXEC_BYTES) {
+        req->total_input_bytes > CONFINFER_MAX_STAGED_EXEC_BYTES ||
+        req->total_output_bytes > CONFINFER_MAX_STAGED_EXEC_BYTES) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
     if (upload->state != CONFINFER_EXEC_UPLOAD_IDLE) {

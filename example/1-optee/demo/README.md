@@ -124,3 +124,32 @@ REE 的 passed 只验证调用与数据，必须结合本轮 BL31 gate 日志确
 190 后续验证已改为全区域逐字核对和 TEE 归还前清零，详见
 `CI/TrustSpan/权限切换问题验证/02_可信读写与归还前清除验证.md`。
 独立测试 TA 必须与 demo 同步部署；旧 TA 没有命令 3，将明确返回不支持。
+
+### 008：当前选型
+
+当前目标为Pythia-70M，完整模型已注册为008；实际验收状态见TeeKern的78号报告。旧GPT-2容量和approxgelu脚本已移出demo，保存在TeeKern的70号历史依据目录；不属于当前执行任务。当前容量约束见73号文档。
+
+### 220：partial Rotary oracle
+
+Pythia-70M所需的NeoX部分旋转；Embedding在TEE按位置读取cos/sin表，Rotary用XNNPACK NEON复数乘处理前R个通道，后缀不变。覆盖8种shape、五档及驻留换位置/复位共120次数值核对，另含形状/执行计划拒绝检查。不是完整008模型测试。
+
+`validation/rotary_source_oracle.py --cc <aarch64-gcc> --output <构建目录>`生成与本地固定XNNPACK原函数的ARM比对程序；在FVP运行输出260组通过，才能计为执行验证。
+
+### 221：Pythia标准单层组合oracle
+
+标准hidden512、8头、FFN2048，核对原始GPT-NeoX按head交错QKV、partial RoPE、静态因果attention和parallel residual。独立double核对8项输出，五档、两个形状、三次驻留执行；修改未来输入不得影响前缀。没有KV cache，不是完整008或TTFT测试。进度见TeeKern的75号报告。
+
+### 222：动态因果遮罩与Softmax oracle
+
+CausalMask输入为连续FP32 scores[heads,queries,capacity]、INT32查询位置与INT32有效长度，TEE内保留有效因果前缀，其余写负无穷。固定Image内改变位置/长度，独立核对masked数据及Softmax概率；含非法输入拒绝与重载恢复。不是KV缓存或完整008。详细契约与结果见TeeKern的76号报告。
+
+`validation/mask_fill_source_oracle.py --cc <aarch64-gcc> --output <构建目录>`构建与本地XNNPACK fill原函数的ARM比对；实际执行1032组通过后才计入验证。
+
+## 驻留生成测试
+
+- `223`：固定状态生命周期、按位置更新cache、pending失败拒绝/reset恢复、容量边界、跨分区Linear共享及确定性token反馈。
+- `008`：标准Pythia-70M，FP32随机参数，6层、512宽、8 heads、FFN2048、词表50304；prompt128、输出32 token、KV容量256。prefill与decode是同一Image的两个分区，所有权重/KV驻留，生成在TEE取argmax。
+- `CONFINFER_CAPACITY_ONLY=1 ./confinfer_demo 008`：只构建并核查五档Image，不算执行测试。
+- `validation/argmax_source_oracle.py`：编译本地XNNPACK rmax源码与适配内核，在目标AArch64比较尾部、偏移和并列最大值规则。
+
+008计时为每步bridge调用、输入打包与输出拷贝之和；输出包含用于核对的50304个logits、token及TEE实际有效长度。prepare/build/unload另列；TTFT为prefill调用，decode速率为31个decode结果除以对应总秒数。与预训练任务质量无关。状态失败后reset或卸载，不能跳过pending提交继续decode；两入口不能并发调用。完整性能结果以78号验收记录的实际状态为准；77记录机制实现与原平台回归。

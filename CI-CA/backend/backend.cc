@@ -30,13 +30,26 @@ void bind_cpu_exec(Layer* layer, LayerType type) {
             cpu::prepare_gelu(layer);
             layer->setExec(cpu::execute_gelu);
             break;
+        case LayerType::TANH:
+            cpu::prepare_tanh(layer);
+            layer->setExec(cpu::execute_tanh);
+            break;
         case LayerType::DROPOUT:
             cpu::prepare_dropout(layer);
             layer->setExec(cpu::execute_dropout);
             break;
+        case LayerType::RESHAPE:
         case LayerType::FLATTEN:
             cpu::prepare_flatten(layer);
             layer->setExec(cpu::execute_flatten);
+            break;
+        case LayerType::SLICE:
+            cpu::prepare_slice(layer);
+            layer->setExec(cpu::execute_slice);
+            break;
+        case LayerType::TRANSPOSE:
+            cpu::prepare_transpose(layer);
+            layer->setExec(cpu::execute_transpose);
             break;
         case LayerType::SOFTMAX:
             cpu::prepare_softmax(layer);
@@ -53,6 +66,28 @@ void bind_cpu_exec(Layer* layer, LayerType type) {
         case LayerType::BIASADD:
             cpu::prepare_biasadd(layer);
             layer->setExec(cpu::execute_biasadd);
+            break;
+        case LayerType::CSR_AGGREGATE:
+            layer->setExec(cpu::execute_csr);
+            break;
+        case LayerType::SEQUENCE_START:
+        case LayerType::CACHE_ROWS:
+        case LayerType::ARGMAX:
+        case LayerType::SEQUENCE_COMMIT:
+            layer->setExec(cpu::execute_sequence);
+            break;
+        case LayerType::CAUSAL_MASK:
+            layer->setExec(cpu::execute_causal_mask);
+            break;
+        case LayerType::ROTARY:
+            layer->setExec(cpu::execute_rotary);
+            break;
+        case LayerType::EMBEDDING:
+            layer->setExec(cpu::execute_embedding);
+            break;
+        case LayerType::CONCAT_PARAM:
+            cpu::prepare_concat_param(layer);
+            layer->setExec(cpu::execute_concat_param);
             break;
         case LayerType::CONCAT:
             cpu::prepare_concat(layer);
@@ -123,9 +158,18 @@ void bind_cpu_ref_exec(Layer* layer, LayerType type) {
             cpu_ref::prepare_dropout(layer);
             layer->setExec(cpu_ref::execute_dropout);
             break;
+        case LayerType::RESHAPE:
         case LayerType::FLATTEN:
             cpu_ref::prepare_flatten(layer);
             layer->setExec(cpu_ref::execute_flatten);
+            break;
+        case LayerType::SLICE:
+            cpu_ref::prepare_slice(layer);
+            layer->setExec(cpu_ref::execute_slice);
+            break;
+        case LayerType::TRANSPOSE:
+            cpu_ref::prepare_transpose(layer);
+            layer->setExec(cpu_ref::execute_transpose);
             break;
         case LayerType::LINEAR:
             cpu_ref::prepare_linear(layer);

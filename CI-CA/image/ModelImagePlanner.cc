@@ -1,3 +1,5 @@
+#include <confinfer_csr.h>
+#include <confinfer_transpose.h>
 #include <image/ModelImagePlan.h>
 #include <image/ModelImageKernelRequirements.h>
 
@@ -7,6 +9,7 @@
 #include <core/ops/linear.h>
 #include <core/ops/normalization.h>
 #include <core/ops/pool.h>
+#include <core/ops/reshape.h>
 
 #include <algorithm>
 #include <unordered_map>
@@ -104,8 +107,8 @@ bool gemm_tile_fits_in_cache(uint64_t mr, uint64_t nc,
 /*
  * 固定 FVP profile 的版本与 XNNPACK xnn_gemm_best_tile_size() 同构。
  * 完整 kernel/packing/dispatcher 来源记录在 docs/XNNPACK_PATH_PROVENANCE.md：
- * 先求 cache 能容纳的最大 NR 倍数，再用二分搜索选择仍可为两个 worker
- * 各保留至少五个 tile 的最大 NC。FVP profile 当前只声明可确认的
+ * 先求 cache 能容纳的最大 NR 倍数，再用二分搜索选择满足 tile 数的最大 NC。
+ * 单 slot 至少一块，多 slot 每个至少五块。FVP profile 当前只声明可确认的
  * 32 KiB、64-byte cache-line L1D；最小 tile 放不下时与“未知 L2”分支
  * 一样停止 cache 限制，而不是臆造 L2 容量。
  */
@@ -123,7 +126,8 @@ uint32_t choose_gemm_nc(uint64_t num_groups, uint32_t m, uint32_t n,
                         "GEMM tile domain is empty");
     const uint64_t effective_mr = std::min<uint64_t>(mr, m);
     const uint64_t effective_nr = std::min<uint64_t>(nr, n);
-    const uint64_t minimum_tiles = minimum_tiles_per_worker * worker_count;
+    const uint64_t minimum_tiles = worker_count > 1U ?
+        minimum_tiles_per_worker * worker_count : 1U;
     const uint64_t m_tiles = divide_round_up(m, effective_mr);
     uint64_t cache_size = l1d_bytes;
     uint64_t cache_line_size = l1d_cache_line_bytes;
@@ -207,9 +211,12 @@ uint32_t kernel_isa_flags(uint32_t kernel_id)
     case CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON:
     case CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NHWC_NEON_2X8:
     case CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8:
+    case CONFINFER_MODEL_IMAGE_KERNEL_MULC_FP32_NEON_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16:
+    case CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_X32_NEON:
     case CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8:
+    case CONFINFER_MODEL_IMAGE_KERNEL_TANH_FP32_NEONFMA_U16:
     case CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA:
     case CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_MATMUL_FP32_PACKED_NEON_4X8:
@@ -219,6 +226,11 @@ uint32_t kernel_isa_flags(uint32_t kernel_id)
     case CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_FP32_9P4C:
     case CONFINFER_MODEL_IMAGE_KERNEL_MAXPOOL2D_FP32_RANGE:
     case CONFINFER_MODEL_IMAGE_KERNEL_AVGPOOL2D_FP32_RANGE:
+        return CONFINFER_MODEL_IMAGE_KERNEL_ISA_AARCH64_NEON_FMA;
+    case CONFINFER_MODEL_IMAGE_KERNEL_ARGMAX_FP32_NEON_U16:
+    case CONFINFER_MODEL_IMAGE_KERNEL_CAUSAL_MASK_FP32_NEON_U16:
+    case CONFINFER_MODEL_IMAGE_KERNEL_ROTARY_FP32_NEON_U8:
+    case CONFINFER_MODEL_IMAGE_KERNEL_CSR_FP32_SPMM:
         return CONFINFER_MODEL_IMAGE_KERNEL_ISA_AARCH64_NEON_FMA;
     case CONFINFER_MODEL_IMAGE_KERNEL_REFERENCE:
     default:
@@ -251,6 +263,9 @@ ParamUseCounts count_tee_param_uses(
         Kernel::core::ParamRole::BIAS,
         Kernel::core::ParamRole::RUNNING_MEAN,
         Kernel::core::ParamRole::RUNNING_VAR,
+        Kernel::core::ParamRole::CSR_ROWPTR,
+        Kernel::core::ParamRole::CSR_COLUMNS,
+        Kernel::core::ParamRole::CSR_WEIGHTS,
     };
     ParamUseCounts counts;
 
@@ -361,7 +376,8 @@ bool supports_packed_linear(Kernel::core::Layer* layer,
     }
     desc = find_param_desc(param_descs, static_cast<confinfer_param_id_t>(weight_id));
     if (!desc || desc->byte_size != requirements->source_weight_bytes ||
-        desc->storage_size != requirements->packed_weight_bytes ||
+        (desc->storage_size != requirements->packed_weight_bytes &&
+         desc->storage_size != desc->byte_size) ||
         desc->layout != CONFINFER_MODEL_IMAGE_LAYOUT_NATIVE) {
         return false;
     }
@@ -622,7 +638,8 @@ ModelImagePlan ModelImagePlanner::makePlan(
     ModelImagePlanProfile profile,
     const std::vector<ModelImageParamDesc>& param_descs,
     uint32_t model_param_data_size,
-    uint32_t execution_slot_count) const
+    uint32_t execution_slot_count,
+    const std::vector<ModelImageParameterView>& views) const
 {
     ModelImagePlan plan;
 
@@ -637,6 +654,7 @@ ModelImagePlan ModelImagePlanner::makePlan(
     plan._profile = profile;
     plan._execution_slot_count = execution_slot_count;
     const ParamUseCounts param_use_counts = count_tee_param_uses(parts);
+    const auto linear_weights = collectInplacePackedLinearWeights(parts);
     for (const auto& part : parts) {
         ModelImagePartitionPlan partition_plan;
         uint32_t conv_nhwc_input_size = 0;
@@ -723,9 +741,15 @@ ModelImagePlan ModelImagePlanner::makePlan(
             if (unit_plan.kernel_config_id == 0U && single_core && supports_packed_linear(
                     part.topo()[topo_index], param_descs, &linear_requirements,
                     &weight_desc)) {
-                const auto param_use = param_use_counts.find(weight_desc->param_id);
-
-                if (param_use != param_use_counts.end() && param_use->second == 1U) {
+                const auto* selected_layer = part.topo()[topo_index];
+                const uint32_t bias = selected_layer->paramId(Kernel::core::ParamRole::BIAS);
+                const uint32_t bias_id = bias == INVALID_VALUE_U ? CONFINFER_INVALID_PARAM_ID : bias;
+                const bool separate_view = std::any_of(views.begin(), views.end(),
+                    [&](const ModelImageParameterView& v) {
+                        return v.weight_id == weight_desc->param_id &&
+                               v.bias_id == bias_id;
+                    });
+                if (linear_weights.count(weight_desc->param_id) || separate_view) {
                     const auto *linear = dynamic_cast<const Kernel::core::Linear_L *>(
                         part.topo()[topo_index]);
                     const uint32_t output_rows =
@@ -762,7 +786,7 @@ ModelImagePlan ModelImagePlanner::makePlan(
                             static_cast<confinfer_value_id_t>(
                                 part.topo()[topo_index]->output(0).id));
                     }
-                    partition_plan.transforms.push_back({
+                    if (!separate_view) partition_plan.transforms.push_back({
                         static_cast<uint32_t>(partition_plan.transforms.size()),
                         CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_PARAMETER,
                         CONFINFER_MODEL_IMAGE_TRANSFORM_PREPARE,
@@ -865,6 +889,68 @@ ModelImagePlan ModelImagePlanner::makePlan(
                     1, 16, 4096);
             }
             if (single_core && unit_plan.kernel_config_id == 0U &&
+                part.topo()[topo_index]->type() == Kernel::core::LayerType::SLICE) {
+                unit_plan.kernel_config_id = ensure_kernel_config(partition_plan.kernel_configs,
+                    CONFINFER_MODEL_IMAGE_KERNEL_SLICE_COPY, 1, 1, 1);
+            }
+            if (single_core && unit_plan.kernel_config_id == 0U &&
+                part.topo()[topo_index]->type() == Kernel::core::LayerType::TRANSPOSE) {
+                auto* op = dynamic_cast<Kernel::core::Transpose_L*>(part.topo()[topo_index]);
+                confinfer_transpose_plan_t transpose = {};
+                EXIT_ERROR_CHECK_EQ(false, confinfer_plan_transpose(op->input(0).data.shape.ndim,
+                    op->input(0).data.shape.dims, op->permutation().data(), &transpose), "Invalid transpose selection");
+                const uint32_t kernel = transpose.path == CONFINFER_TRANSPOSE_X32 ?
+                    CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_X32_NEON :
+                    transpose.path == CONFINFER_TRANSPOSE_COPY ?
+                    CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_COPY : CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_BLOCKS;
+                unit_plan.kernel_config_id = ensure_kernel_config(partition_plan.kernel_configs, kernel, 1, 1, 1);
+            }
+            if (single_core && part.topo()[topo_index]->type()==Kernel::core::LayerType::CSR_AGGREGATE) {
+                const uint32_t rows=part.topo()[topo_index]->output(0).data.shape.dims[0];
+                unit_plan.kernel_config_id=ensure_kernel_config(partition_plan.kernel_configs,
+                    CONFINFER_MODEL_IMAGE_KERNEL_CSR_FP32_SPMM,1,1,(rows+5U*execution_slot_count-1U)/(5U*execution_slot_count));
+            }
+            if (single_core) {
+                auto* op=part.topo()[topo_index]; const auto type=op->type();
+                if(type==Kernel::core::LayerType::SEQUENCE_START || type==Kernel::core::LayerType::SEQUENCE_COMMIT ||
+                   type==Kernel::core::LayerType::CACHE_ROWS || type==Kernel::core::LayerType::ARGMAX) {
+                    const uint32_t rows=type==Kernel::core::LayerType::CACHE_ROWS?op->output(0).data.shape.dims[0]:
+                        type==Kernel::core::LayerType::ARGMAX?op->input(0).data.shape.dims[0]:1U;
+                    const bool argmax=type==Kernel::core::LayerType::ARGMAX;
+                    unit_plan.kernel_config_id=ensure_kernel_config(partition_plan.kernel_configs,
+                        argmax?CONFINFER_MODEL_IMAGE_KERNEL_ARGMAX_FP32_NEON_U16:CONFINFER_MODEL_IMAGE_KERNEL_SEQUENCE_ROWS,
+                        1,argmax?16:1,(rows+execution_slot_count-1U)/execution_slot_count);
+                }
+            }
+            if (single_core && part.topo()[topo_index]->type() == Kernel::core::LayerType::CAUSAL_MASK) {
+                const auto& shape = part.topo()[topo_index]->input(0).data.shape;
+                const uint32_t rows = shape.dims[0] * shape.dims[1];
+                unit_plan.kernel_config_id = ensure_kernel_config(partition_plan.kernel_configs,
+                    CONFINFER_MODEL_IMAGE_KERNEL_CAUSAL_MASK_FP32_NEON_U16, 1, 16,
+                    (rows + execution_slot_count - 1U) / execution_slot_count);
+            }
+            if (single_core && part.topo()[topo_index]->type() == Kernel::core::LayerType::ROTARY) {
+                const auto& shape = part.topo()[topo_index]->input(0).data.shape;
+                const uint32_t rows = shape.dims[0] * shape.dims[1];
+                unit_plan.kernel_config_id = ensure_kernel_config(partition_plan.kernel_configs,
+                    CONFINFER_MODEL_IMAGE_KERNEL_ROTARY_FP32_NEON_U8, 1, 8,
+                    (rows + execution_slot_count - 1U) / execution_slot_count);
+            }
+            if (single_core && part.topo()[topo_index]->type() == Kernel::core::LayerType::EMBEDDING) {
+                auto* op=part.topo()[topo_index];
+                const uint32_t rows=op->input(0).data.shape.size;
+                const uint32_t tasks=op->output(0).data.shape.size>=262144U ? execution_slot_count : 1U;
+                unit_plan.kernel_config_id=ensure_kernel_config(partition_plan.kernel_configs,
+                    CONFINFER_MODEL_IMAGE_KERNEL_EMBEDDING_FP32_ROWS,1,1,(rows+tasks-1U)/tasks);
+            }
+            if (single_core && unit_plan.kernel_config_id == 0U &&
+                part.topo()[topo_index]->type() == Kernel::core::LayerType::CONCAT_PARAM) {
+                auto* op = dynamic_cast<Kernel::core::ConcatParam_L*>(part.topo()[topo_index]);
+                const auto plan = op->copyPlan();
+                unit_plan.kernel_config_id = ensure_kernel_config(partition_plan.kernel_configs,
+                    CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_PARAM_COPY, 1, 1, plan.tile);
+            }
+            if (single_core && unit_plan.kernel_config_id == 0U &&
                 part.topo()[topo_index]->type() == Kernel::core::LayerType::GELU &&
                 part.topo()[topo_index]->inputNum() == 1U &&
                 part.topo()[topo_index]->outputNum() == 1U &&
@@ -876,6 +962,19 @@ ModelImagePlan ModelImagePlanner::makePlan(
                     partition_plan.kernel_configs,
                     CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8,
                     1, 8, 4096);
+            }
+            if (single_core && unit_plan.kernel_config_id == 0U &&
+                part.topo()[topo_index]->type() == Kernel::core::LayerType::TANH &&
+                part.topo()[topo_index]->inputNum() == 1U &&
+                part.topo()[topo_index]->outputNum() == 1U &&
+                part.topo()[topo_index]->input(0).data.dtype == Kernel::core::DataType::FP32 &&
+                part.topo()[topo_index]->output(0).data.dtype == Kernel::core::DataType::FP32 &&
+                part.topo()[topo_index]->input(0).data.shape.size ==
+                    part.topo()[topo_index]->output(0).data.shape.size) {
+                unit_plan.kernel_config_id = ensure_kernel_config(
+                    partition_plan.kernel_configs,
+                    CONFINFER_MODEL_IMAGE_KERNEL_TANH_FP32_NEONFMA_U16,
+                    1, 16, 4096);
             }
             if (single_core && unit_plan.kernel_config_id == 0U &&
                 part.topo()[topo_index]->type() == Kernel::core::LayerType::SOFTMAX &&
@@ -922,6 +1021,21 @@ ModelImagePlan ModelImagePlanner::makePlan(
                 }
             }
             if (single_core && unit_plan.kernel_config_id == 0U &&
+                part.topo()[topo_index]->type() == Kernel::core::LayerType::MUL &&
+                part.topo()[topo_index]->inputNum() == 2U &&
+                part.topo()[topo_index]->outputNum() == 1U) {
+                auto* layer = part.topo()[topo_index];
+                if (layer->input(0).data.dtype == Kernel::core::DataType::FP32 &&
+                    layer->input(1).data.dtype == Kernel::core::DataType::FP32 &&
+                    layer->output().data.dtype == Kernel::core::DataType::FP32 &&
+                    (layer->input(0).data.shape.size == 1U ||
+                     layer->input(1).data.shape.size == 1U)) {
+                    unit_plan.kernel_config_id = ensure_kernel_config(
+                        partition_plan.kernel_configs,
+                        CONFINFER_MODEL_IMAGE_KERNEL_MULC_FP32_NEON_U8, 1, 8, 4096);
+                }
+            }
+            if (single_core && unit_plan.kernel_config_id == 0U &&
                 part.topo()[topo_index]->type() == Kernel::core::LayerType::CONCAT &&
                 part.topo()[topo_index]->inputNum() >= 2U &&
                 part.topo()[topo_index]->outputNum() == 1U &&
@@ -946,7 +1060,8 @@ ModelImagePlan ModelImagePlanner::makePlan(
                     CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC, 1, 1, 1);
             }
             if (single_core && unit_plan.kernel_config_id == 0U &&
-                (part.topo()[topo_index]->type() == Kernel::core::LayerType::FLATTEN ||
+                (part.topo()[topo_index]->type() == Kernel::core::LayerType::RESHAPE ||
+                 part.topo()[topo_index]->type() == Kernel::core::LayerType::FLATTEN ||
                  part.topo()[topo_index]->type() == Kernel::core::LayerType::DROPOUT) &&
                 part.topo()[topo_index]->inputNum() == 1U &&
                 part.topo()[topo_index]->outputNum() == 1U &&
@@ -1339,6 +1454,26 @@ ModelImagePlan ModelImagePlanner::makePlan(
             runtime_data_size += matmul_packed_rhs_size;
         }
 
+        uint32_t csr_offset=0,csr_size=0;
+        runtime_data_size=align_up(runtime_data_size,CONFINFER_MODEL_IMAGE_ALIGNMENT);
+        EXIT_ERROR_CHECK_EQ(true,runtime_data_size>UINT32_MAX,"CSR runtime offset overflow");
+        csr_offset=static_cast<uint32_t>(runtime_data_size);
+        for(const auto& unit:partition_plan.units){
+            if(partition_plan.kernel_configs[unit.kernel_config_id].kernel_id!=CONFINFER_MODEL_IMAGE_KERNEL_CSR_FP32_SPMM)continue;
+            auto* layer=part.topo()[unit.layer_begin];
+            const auto* w=layer->param(Kernel::core::ParamRole::CSR_WEIGHTS);
+            const uint32_t bytes=confinfer_csr_packed_bytes(layer->output(0).data.shape.dims[0],w->shape.size);
+            EXIT_ERROR_CHECK_EQ(true,!bytes || uint64_t(csr_size)+bytes>UINT32_MAX-CONFINFER_MODEL_IMAGE_ALIGNMENT,"CSR packed capacity overflow");
+            uint32_t source_offset=0;bool found=false;
+            for(const auto& desc:param_descs)if(desc.param_id==layer->paramId(Kernel::core::ParamRole::CSR_WEIGHTS)){source_offset=desc.data_offset;found=true;break;}
+            EXIT_ERROR_CHECK_EQ(false,found,"CSR weight parameter missing");
+            partition_plan.transforms.push_back({static_cast<uint32_t>(partition_plan.transforms.size()),
+                CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_CSR,CONFINFER_MODEL_IMAGE_TRANSFORM_PREPARE,0,
+                CONFINFER_MODEL_IMAGE_REGION_RAW_PARAMETER,CONFINFER_MODEL_IMAGE_REGION_CSR_PACKED,
+                unit.kernel_config_id,unit.unit_id,source_offset,csr_size,bytes,w->shape.size*4U});
+            csr_size=static_cast<uint32_t>(align_up(uint64_t(csr_size)+bytes,CONFINFER_MODEL_IMAGE_ALIGNMENT));
+        }
+        runtime_data_size+=csr_size;
         /*
          * 所有 profile 使用同一种最终 runtime 布局。control region 固定为
          * partition runtime slice 的最后一个 page-aligned region，用于
@@ -1436,6 +1571,11 @@ ModelImagePlan ModelImagePlanner::makePlan(
                 CONFINFER_MODEL_IMAGE_INVALID_KERNEL_CONFIG_ID,
             });
         }
+        if(csr_size)partition_plan.memory_regions.push_back({
+            CONFINFER_MODEL_IMAGE_REGION_CSR_PACKED,CONFINFER_MODEL_IMAGE_REGION_CSR_PACKED,
+            CONFINFER_MODEL_IMAGE_STORAGE_PARTITION_RUNTIME,CONFINFER_MODEL_IMAGE_REGION_FLAG_ENABLED,
+            csr_offset,csr_size,CONFINFER_MODEL_IMAGE_ALIGNMENT,CONFINFER_MODEL_IMAGE_LIFETIME_MODEL,
+            CONFINFER_MODEL_IMAGE_LAYOUT_OPAQUE_WORKSPACE,CONFINFER_MODEL_IMAGE_INVALID_KERNEL_CONFIG_ID});
         partition_plan.memory_regions.push_back({
             CONFINFER_MODEL_IMAGE_REGION_PARALLEL_CONTROL,
             CONFINFER_MODEL_IMAGE_REGION_PARALLEL_CONTROL,

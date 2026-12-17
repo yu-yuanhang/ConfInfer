@@ -2,10 +2,13 @@
 #define __MODEL_IMAGE_KERNEL_REQUIREMENTS_H_CA__
 
 #include <cstdint>
+#include <vector>
+#include <unordered_set>
 
 namespace Kernel {
 namespace core {
 class Layer;
+class ExecPartition;
 }
 namespace image {
 
@@ -33,6 +36,9 @@ struct ModelImagePackedBatchNormRequirements {
     uint32_t source_weight_bytes = 0;
     uint32_t packed_weight_bytes = 0;
 };
+
+std::unordered_set<uint32_t> collectInplacePackedLinearWeights(
+    const std::vector<Kernel::core::ExecPartition>& parts);
 
 bool getPackedLinearRequirements(
     Kernel::core::Layer *layer,

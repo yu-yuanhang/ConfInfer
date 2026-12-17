@@ -1,3 +1,4 @@
+#include <backend/confinfer_csr_backend.h>
 #include <tee_internal_api.h>
 #include <tee_internal_api_extensions.h>
 
@@ -21,8 +22,20 @@ static const char *layer_type_name(uint32_t layer_type)
     case CONFINFER_LAYER_RELU: return "relu";
     case CONFINFER_LAYER_SIGMOID: return "sigmoid";
     case CONFINFER_LAYER_GELU: return "gelu";
+    case CONFINFER_LAYER_TANH: return "tanh";
+    case CONFINFER_LAYER_CSR_AGGREGATE: return "csr_aggregate";
+    case CONFINFER_LAYER_SEQUENCE_START: return "sequence_start";
+    case CONFINFER_LAYER_CACHE_ROWS: return "cache_rows";
+    case CONFINFER_LAYER_ARGMAX: return "argmax";
+    case CONFINFER_LAYER_SEQUENCE_COMMIT: return "sequence_commit";
+    case CONFINFER_LAYER_CAUSAL_MASK: return "causal_mask";
+    case CONFINFER_LAYER_ROTARY: return "rotary";
+    case CONFINFER_LAYER_EMBEDDING: return "embedding";
     case CONFINFER_LAYER_DROPOUT: return "dropout";
     case CONFINFER_LAYER_FLATTEN: return "flatten";
+    case CONFINFER_LAYER_RESHAPE: return "reshape";
+    case CONFINFER_LAYER_SLICE: return "slice";
+    case CONFINFER_LAYER_TRANSPOSE: return "transpose";
     case CONFINFER_LAYER_BIASADD: return "biasadd";
     case CONFINFER_LAYER_MATMUL: return "matmul";
     case CONFINFER_LAYER_LINEAR: return "linear";
@@ -30,6 +43,7 @@ static const char *layer_type_name(uint32_t layer_type)
     case CONFINFER_LAYER_ADD: return "add";
     case CONFINFER_LAYER_MUL: return "mul";
     case CONFINFER_LAYER_CONCAT: return "concat";
+    case CONFINFER_LAYER_CONCAT_PARAM: return "concat_param";
     default: return "unknown";
     }
 }
@@ -63,12 +77,24 @@ static const char *kernel_name(uint32_t kernel_id)
         return "ta_execute_avgpool2d_fp32_range";
     case CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8:
         return "ta_execute_add_fp32_neon_u8";
+    case CONFINFER_MODEL_IMAGE_KERNEL_MULC_FP32_NEON_U8:
+        return "ta_execute_mulc_fp32_neon_u8";
     case CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8:
         return "ta_execute_mul_fp32_neon_u8";
     case CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16:
         return "ta_execute_sigmoid_fp32_neonfma_rr1_lut64_p2_u16";
+    case CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_X32_NEON:
+        return "ta_transpose_x32_neon_tbl128";
+    case CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_BLOCKS:
+        return "ta_transpose_contiguous_blocks";
+    case CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_COPY:
+        return "ta_transpose_copy";
+    case CONFINFER_MODEL_IMAGE_KERNEL_SLICE_COPY:
+        return "ta_slice_contiguous_copy";
     case CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8:
         return "ta_execute_gelu_fp32_neonfma_rational_12_10_u8";
+    case CONFINFER_MODEL_IMAGE_KERNEL_TANH_FP32_NEONFMA_U16:
+        return "ta_execute_tanh_fp32_neonfma_rational_9_8_u16";
     case CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA:
         return "ta_execute_softmax_fp32_neonfma";
     case CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8:
@@ -83,6 +109,14 @@ static const char *kernel_name(uint32_t kernel_id)
         return "ta_execute_adaptive_maxpool2d_fp32_nhwc_9p4c";
     case CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_FP32_9P4C:
         return "ta_execute_adaptive_avgpool2d_fp32_nhwc_9p4c";
+    case CONFINFER_MODEL_IMAGE_KERNEL_CSR_FP32_SPMM: return "csr_fp32_spmm";
+    case CONFINFER_MODEL_IMAGE_KERNEL_SEQUENCE_ROWS: return "sequence_rows";
+    case CONFINFER_MODEL_IMAGE_KERNEL_ARGMAX_FP32_NEON_U16: return "argmax_fp32_neon_u16";
+    case CONFINFER_MODEL_IMAGE_KERNEL_CAUSAL_MASK_FP32_NEON_U16: return "causal_mask_fp32_neon_u16";
+    case CONFINFER_MODEL_IMAGE_KERNEL_ROTARY_FP32_NEON_U8: return "rotary_fp32_neon_u8";
+    case CONFINFER_MODEL_IMAGE_KERNEL_EMBEDDING_FP32_ROWS: return "embedding_fp32_rows";
+    case CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_PARAM_COPY:
+        return "ta_execute_concat_param_range";
     case CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC:
         return "ta_execute_concat_x32_copy_nc";
     case CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW:
@@ -127,12 +161,19 @@ static TEE_Result default_execute_layer(const ta_backend_t *backend,
         return ta_execute_relu_fp32(ctx);
     case CONFINFER_LAYER_SIGMOID:
         return ta_execute_sigmoid_fp32(ctx);
+    case CONFINFER_LAYER_SLICE:
+        return ta_execute_slice_reference(ctx);
+    case CONFINFER_LAYER_TRANSPOSE:
+        return ta_execute_transpose_reference(ctx);
     case CONFINFER_LAYER_GELU:
         return ta_execute_gelu_fp32(ctx);
+    case CONFINFER_LAYER_TANH:
+        return ta_execute_tanh_fp32(ctx);
     case CONFINFER_LAYER_DROPOUT:
         return ta_execute_dropout_fp32(ctx);
     case CONFINFER_LAYER_SOFTMAX:
         return ta_execute_softmax_fp32(ctx);
+    case CONFINFER_LAYER_RESHAPE:
     case CONFINFER_LAYER_FLATTEN:
         return ta_execute_flatten_default(ctx);
     case CONFINFER_LAYER_BIASADD:
@@ -141,6 +182,20 @@ static TEE_Result default_execute_layer(const ta_backend_t *backend,
         return ta_execute_add_fp32(ctx);
     case CONFINFER_LAYER_MUL:
         return ta_execute_mul_fp32(ctx);
+    case CONFINFER_LAYER_CSR_AGGREGATE: return ta_execute_csr(ctx,NULL,0,UINT32_MAX);
+    case CONFINFER_LAYER_SEQUENCE_START:
+    case CONFINFER_LAYER_CACHE_ROWS:
+    case CONFINFER_LAYER_ARGMAX:
+    case CONFINFER_LAYER_SEQUENCE_COMMIT:
+        return ta_execute_sequence(ctx,0,UINT32_MAX,false);
+    case CONFINFER_LAYER_CAUSAL_MASK:
+        return ta_execute_causal_mask(ctx,0,UINT32_MAX,false);
+    case CONFINFER_LAYER_ROTARY:
+        return ta_execute_rotary(ctx,0,UINT32_MAX,false);
+    case CONFINFER_LAYER_EMBEDDING:
+        return ta_execute_embedding_rows(ctx,0,UINT32_MAX);
+    case CONFINFER_LAYER_CONCAT_PARAM:
+        return ta_execute_concat_param_range(ctx, 0, UINT32_MAX);
     case CONFINFER_LAYER_CONCAT:
         return ta_execute_concat_fp32(ctx);
     case CONFINFER_LAYER_MATMUL:
@@ -292,6 +347,15 @@ static TEE_Result execute_packed_linear_unit(ta_model_t *model,
     if (unit->layer_count != 1 || unit->layer_begin >= partition->layer_count) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
+    if (partition->packed_parameter_bindings &&
+        partition->packed_parameter_bindings[unit->unit_id].data) {
+        const ta_packed_parameter_binding_t *binding =
+            &partition->packed_parameter_bindings[unit->unit_id];
+        TEE_MemFill(&ctx, 0, sizeof(ctx));
+        ctx.model = model; ctx.partition = partition;
+        ctx.layer = &partition->layers[unit->layer_begin];
+        return execute_packed_linear_tile(&ctx, config, tile, binding->data, binding->byte_size);
+    }
     for (i = 0; i < partition->transform_count; ++i) {
         if (partition->transforms[i].consumer_execution_unit_id == unit->unit_id) {
             transform = &partition->transforms[i];
@@ -359,6 +423,12 @@ static TEE_Result execute_fused_linear_relu_unit(ta_model_t *model,
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
+    if (partition->packed_parameter_bindings &&
+        partition->packed_parameter_bindings[unit->unit_id].data) {
+        const ta_packed_parameter_binding_t *binding =
+            &partition->packed_parameter_bindings[unit->unit_id];
+        return execute_packed_linear_tile(&ctx, config, tile, binding->data, binding->byte_size);
+    }
     for (i = 0; i < partition->transform_count; ++i) {
         if (partition->transforms[i].consumer_execution_unit_id == unit->unit_id) {
             transform = &partition->transforms[i];
@@ -622,8 +692,13 @@ static TEE_Result execute_unit(const ta_backend_t *backend,
     case CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_FP32_9P8C_NEONFMA:
     case CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_RELU_FP32_9P8C_NEONFMA:
         return execute_packed_conv2d_unit(model, partition, unit, config, tile);
+    case CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_X32_NEON:
+    case CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_BLOCKS:
+    case CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_COPY:
+    case CONFINFER_MODEL_IMAGE_KERNEL_SLICE_COPY:
     case CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON:
     case CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8:
+    case CONFINFER_MODEL_IMAGE_KERNEL_TANH_FP32_NEONFMA_U16:
     case CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16:
     case CONFINFER_MODEL_IMAGE_KERNEL_SOFTMAX_FP32_NEONFMA:
     case CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON:
@@ -631,12 +706,20 @@ static TEE_Result execute_unit(const ta_backend_t *backend,
     case CONFINFER_MODEL_IMAGE_KERNEL_MAXPOOL2D_FP32_RANGE:
     case CONFINFER_MODEL_IMAGE_KERNEL_AVGPOOL2D_FP32_RANGE:
     case CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8:
+    case CONFINFER_MODEL_IMAGE_KERNEL_MULC_FP32_NEON_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8:
     case CONFINFER_MODEL_IMAGE_KERNEL_LAYERNORM_FP32_NEON_U16:
     case CONFINFER_MODEL_IMAGE_KERNEL_GROUPNORM_FP32_NEON_U16:
     case CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_FP32_9P4C:
     case CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_FP32_9P4C:
+    case CONFINFER_MODEL_IMAGE_KERNEL_CSR_FP32_SPMM:
+    case CONFINFER_MODEL_IMAGE_KERNEL_SEQUENCE_ROWS:
+    case CONFINFER_MODEL_IMAGE_KERNEL_ARGMAX_FP32_NEON_U16:
+    case CONFINFER_MODEL_IMAGE_KERNEL_CAUSAL_MASK_FP32_NEON_U16:
+    case CONFINFER_MODEL_IMAGE_KERNEL_ROTARY_FP32_NEON_U8:
+    case CONFINFER_MODEL_IMAGE_KERNEL_EMBEDDING_FP32_ROWS:
+    case CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_PARAM_COPY:
     case CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC:
     case CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW: {
         ta_layer_exec_ctx_t ctx;
@@ -654,12 +737,43 @@ static TEE_Result execute_unit(const ta_backend_t *backend,
                    input->data.byte_size == output->data.byte_size ?
                        TEE_SUCCESS : TEE_ERROR_BAD_PARAMETERS;
         }
+        if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SLICE_COPY)
+            return ta_execute_slice_range(&ctx, tile->m_begin, tile->m_size);
+        if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_X32_NEON ||
+            config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_BLOCKS ||
+            config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_COPY)
+            return ta_execute_transpose_range(&ctx, tile->m_begin, tile->m_size);
+        if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_CSR_FP32_SPMM) {
+            for(uint32_t i=0;i<partition->transform_count;++i){
+                const confinfer_model_image_transform_t *t=&partition->transforms[i];
+                if(t->kind==CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_CSR && t->consumer_execution_unit_id==unit->unit_id){
+                    const confinfer_model_image_memory_region_t *region=find_partition_region(partition,t->destination_region_id);
+                    uint8_t *base=ta_runtime_region_data(model,partition,t->destination_region_id,1);
+                    if(!region || !base || t->destination_offset>region->size || t->byte_size>region->size-t->destination_offset)return TEE_ERROR_BAD_PARAMETERS;
+                    return ta_execute_csr(&ctx,base+t->destination_offset,tile->m_begin,tile->m_size);
+                }
+            }
+            return TEE_ERROR_BAD_PARAMETERS;
+        }
+        if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SEQUENCE_ROWS || config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ARGMAX_FP32_NEON_U16)
+            return ta_execute_sequence(&ctx,tile->m_begin,tile->m_size,true);
+        if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_CAUSAL_MASK_FP32_NEON_U16)
+            return ta_execute_causal_mask(&ctx,tile->m_begin,tile->m_size,true);
+        if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ROTARY_FP32_NEON_U8)
+            return ta_execute_rotary(&ctx,tile->m_begin,tile->m_size,true);
+        if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_EMBEDDING_FP32_ROWS)
+            return ta_execute_embedding_rows(&ctx,tile->m_begin,tile->m_size);
+        if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_PARAM_COPY)
+            return ta_execute_concat_param_range(&ctx, tile->m_begin, tile->m_size);
         if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC)
             return ta_execute_concat_x32_copy_nc_range(&ctx, tile->m_begin, tile->m_size);
         if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON)
             return ta_execute_relu_fp32_neon_range(&ctx, tile->m_begin, tile->m_size);
         if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8)
             return ta_execute_gelu_fp32_neonfma_u8_range(
+                &ctx, tile->m_begin, tile->m_size);
+        if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_TANH_FP32_NEONFMA_U16)
+            return ta_execute_tanh_fp32_neonfma_u16_range(
                 &ctx, tile->m_begin, tile->m_size);
         if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16)
             return ta_execute_sigmoid_fp32_neonfma_u16_range(
@@ -712,6 +826,8 @@ static TEE_Result execute_unit(const ta_backend_t *backend,
         }
         if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8)
             return ta_execute_add_fp32_neon_u8_range(&ctx, tile->m_begin, tile->m_size);
+        if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MULC_FP32_NEON_U8)
+            return ta_execute_mulc_fp32_neon_u8_range(&ctx, tile->m_begin, tile->m_size);
         if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8)
             return ta_execute_mul_fp32_neon_u8_range(&ctx, tile->m_begin, tile->m_size);
         if (config->kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8)

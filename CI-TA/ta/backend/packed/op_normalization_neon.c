@@ -207,35 +207,63 @@ TEE_Result ta_execute_batchnorm2d_fp32_nhwc_neon_2x8_range(
     return TEE_SUCCESS;
 }
 
-/*
- * XNNPACK reduce-nd uses the AArch64 f32-rsum/f32-rsum2 u16-acc4 family for
- * contiguous reductions.  Keep one complete normalization row on one slot,
- * reduce it with four NEON accumulators, then apply the affine pass in place.
- */
-static void reduce_sum_and_square_u16(const float *src, uint32_t count,
-                                      float *sum, float *sum_square)
+/* Reference: XNNPACK LayerNorm graph, f32-rsum neon-u16-acc4 and vsqrdiffc. */
+static inline __attribute__((always_inline)) float32x4_t normalization_load4(
+    const float *src, float32x4_t mean, int squared_difference)
 {
-    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
-    float32x4_t q0 = s0, q1 = s0, q2 = s0, q3 = s0;
+    float32x4_t value = vld1q_f32(src);
+    if (squared_difference) {
+        value = vsubq_f32(value, mean);
+        value = vmulq_f32(value, value);
+    }
+    return value;
+}
+
+static inline __attribute__((always_inline)) float normalization_reduce_u16(
+    const float *src, uint32_t count, float mean, int squared_difference)
+{
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+    const float32x4_t center = vdupq_n_f32(mean);
     uint32_t i = 0U;
-    for (; i + 16U <= count; i += 16U) {
-        const float32x4_t x0 = vld1q_f32(src + i);
-        const float32x4_t x1 = vld1q_f32(src + i + 4U);
-        const float32x4_t x2 = vld1q_f32(src + i + 8U);
-        const float32x4_t x3 = vld1q_f32(src + i + 12U);
-        s0 = vaddq_f32(s0, x0); s1 = vaddq_f32(s1, x1);
-        s2 = vaddq_f32(s2, x2); s3 = vaddq_f32(s3, x3);
-        q0 = vfmaq_f32(q0, x0, x0); q1 = vfmaq_f32(q1, x1, x1);
-        q2 = vfmaq_f32(q2, x2, x2); q3 = vfmaq_f32(q3, x3, x3);
+    for (; count - i >= 16U; i += 16U) {
+        acc0 = vaddq_f32(acc0, normalization_load4(src + i + 0U, center, squared_difference));
+        acc1 = vaddq_f32(acc1, normalization_load4(src + i + 4U, center, squared_difference));
+        acc2 = vaddq_f32(acc2, normalization_load4(src + i + 8U, center, squared_difference));
+        acc3 = vaddq_f32(acc3, normalization_load4(src + i + 12U, center, squared_difference));
     }
-    s0 = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
-    q0 = vaddq_f32(vaddq_f32(q0, q1), vaddq_f32(q2, q3));
-    *sum = vaddvq_f32(s0);
-    *sum_square = vaddvq_f32(q0);
-    for (; i < count; ++i) {
-        *sum += src[i];
-        *sum_square += src[i] * src[i];
+    if (count - i >= 4U) {
+        acc0 = vaddq_f32(acc0, normalization_load4(src + i, center, squared_difference));
+        i += 4U;
     }
+    if (count - i >= 4U) {
+        acc1 = vaddq_f32(acc1, normalization_load4(src + i, center, squared_difference));
+        i += 4U;
+    }
+    if (count - i >= 4U) {
+        acc2 = vaddq_f32(acc2, normalization_load4(src + i, center, squared_difference));
+        i += 4U;
+    }
+    const float32x4_t total = vaddq_f32(vaddq_f32(acc0, acc2), vaddq_f32(acc1, acc3));
+    float32x2_t result = vadd_f32(vget_low_f32(total), vget_high_f32(total));
+    if (count - i >= 2U) {
+        float32x2_t value = vld1_f32(src + i);
+        if (squared_difference) {
+            value = vsub_f32(value, vget_low_f32(center));
+            value = vmul_f32(value, value);
+        }
+        result = vadd_f32(result, value);
+        i += 2U;
+    }
+    result = vpadd_f32(result, result);
+    if (i < count) {
+        float value = src[i];
+        if (squared_difference) {
+            value -= mean;
+            value *= value;
+        }
+        result = vadd_f32(result, vdup_n_f32(value));
+    }
+    return vget_lane_f32(result, 0);
 }
 
 TEE_Result ta_execute_layernorm_fp32_neon_u16_range(
@@ -281,11 +309,8 @@ TEE_Result ta_execute_layernorm_fp32_neon_u16_range(
     for (uint32_t row = row_begin; row < row_begin + row_count; ++row) {
         const float *x = src + (uint64_t)row * features;
         float *y = dst + (uint64_t)row * features;
-        float sum = 0.0f, sum_square = 0.0f;
-        reduce_sum_and_square_u16(x, features, &sum, &sum_square);
-        const float mean = sum / (float)features;
-        float variance = sum_square / (float)features - mean * mean;
-        if (variance < 0.0f) variance = 0.0f;
+        const float mean = normalization_reduce_u16(x, features, 0.0f, 0) / (float)features;
+        const float variance = normalization_reduce_u16(x, features, mean, 1) / (float)features;
         const float inv_std = 1.0f / ta_math_sqrt_f32(variance + attr->eps);
         const float32x4_t vmean = vdupq_n_f32(mean);
         const float32x4_t vinv = vdupq_n_f32(inv_std);
@@ -349,25 +374,23 @@ TEE_Result ta_execute_groupnorm_fp32_neon_u16_range(
         const uint32_t group = row % attr->num_groups;
         const float *x = src + (uint64_t)row * features;
         float *y = dst + (uint64_t)row * features;
-        float sum = 0.0f, sum_square = 0.0f;
-        reduce_sum_and_square_u16(x, features, &sum, &sum_square);
-        const float mean = sum / (float)features;
-        float variance = sum_square / (float)features - mean * mean;
-        if (variance < 0.0f) variance = 0.0f;
+        const float mean = normalization_reduce_u16(x, features, 0.0f, 0) / (float)features;
+        const float variance = normalization_reduce_u16(x, features, mean, 1) / (float)features;
         const float inv_std = 1.0f / ta_math_sqrt_f32(variance + attr->eps);
         for (uint32_t c = 0U; c < channels_per_group; ++c) {
             const uint32_t channel = group * channels_per_group + c;
             const float scale = attr->affine ? gamma[channel] * inv_std : inv_std;
-            const float shift = attr->affine ? beta[channel] - mean * scale : -mean * scale;
+            const float shift = attr->affine ? beta[channel] : 0.0f;
+            const float32x4_t vmean = vdupq_n_f32(mean);
             const float32x4_t vscale = vdupq_n_f32(scale);
             const float32x4_t vshift = vdupq_n_f32(shift);
             uint32_t i = 0U;
             for (; i + 4U <= inner; i += 4U)
                 vst1q_f32(y + (uint64_t)c * inner + i,
-                    vfmaq_f32(vshift, vld1q_f32(x + (uint64_t)c * inner + i), vscale));
+                    vfmaq_f32(vshift, vsubq_f32(vld1q_f32(x + (uint64_t)c * inner + i), vmean), vscale));
             for (; i < inner; ++i)
                 y[(uint64_t)c * inner + i] =
-                    x[(uint64_t)c * inner + i] * scale + shift;
+                    (x[(uint64_t)c * inner + i] - mean) * scale + shift;
         }
     }
     return TEE_SUCCESS;

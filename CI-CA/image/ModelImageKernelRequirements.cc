@@ -5,6 +5,8 @@
 #include <core/ops/normalization.h>
 
 #include <algorithm>
+#include <unordered_map>
+#include <core/ExecutionPartition.h>
 #include <limits>
 
 namespace Kernel {
@@ -51,6 +53,46 @@ bool valid_fp32_bias(Kernel::core::Layer *layer,
 }
 
 } // namespace
+
+/* 参考 XNNPACK fully-connected-nc.c weights cache 的权重、bias 与 packing 配置复用条件。 */
+std::unordered_set<uint32_t> collectInplacePackedLinearWeights(
+    const std::vector<Kernel::core::ExecPartition>& parts)
+{
+    using namespace Kernel::core;
+    struct Use {
+        UINT partition, bias, k, n;
+        bool valid;
+    };
+    std::unordered_map<UINT, Use> uses;
+    const ParamRole roles[] = {ParamRole::WEIGHT, ParamRole::BIAS,
+                              ParamRole::RUNNING_MEAN, ParamRole::RUNNING_VAR};
+    for (const auto& part : parts) {
+        if (part.domain() != ExecutionDomain::ED_CPU_TEE) continue;
+        for (Layer* layer : part.topo()) {
+            ModelImagePackedLinearRequirements requirements;
+            const bool linear_ok = getPackedLinearRequirements(layer, &requirements);
+            const auto* linear = dynamic_cast<const Linear_L*>(layer);
+            for (ParamRole role : roles) {
+                const UINT id = layer->paramId(role);
+                if (id == INVALID_VALUE_U) continue;
+                Use use{part.id(), layer->paramId(ParamRole::BIAS),
+                        linear ? linear->inFeatures() : 0U,
+                        linear ? linear->outFeatures() : 0U,
+                        role == ParamRole::WEIGHT && linear_ok};
+                auto inserted = uses.emplace(id, use);
+                if (!inserted.second) {
+                    auto& previous = inserted.first->second;
+                    previous.valid = previous.valid && use.valid &&
+                        previous.bias == use.bias &&
+                        previous.k == use.k && previous.n == use.n;
+                }
+            }
+        }
+    }
+    std::unordered_set<uint32_t> result;
+    for (const auto& use : uses) if (use.second.valid) result.insert(use.first);
+    return result;
+}
 
 bool getPackedBatchNormRequirements(
     Kernel::core::Layer *layer,

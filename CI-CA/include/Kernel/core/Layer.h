@@ -2,6 +2,7 @@
 #define __LAYER_H_CA__
 
 #include <core/Param.h>
+#include <memory>
 #include <generic/templateList.h>
 #include <generic/utils.h>
 
@@ -45,8 +46,11 @@ enum class ParamRole : uint8_t {
     BIAS,
     RUNNING_MEAN,
     RUNNING_VAR,
-    // ......
-    UNKNOWN
+    CSR_ROWPTR,
+    CSR_COLUMNS,
+    CSR_WEIGHTS,
+    STATE,
+    UNKNOWN = 255
 };
 
 enum PADDING_MODE : uint32_t {
@@ -81,6 +85,19 @@ enum class LayerType : UINT {
     MUL,
     CONCAT,
     GELU,
+    RESHAPE,
+    TRANSPOSE,
+    SLICE,
+    CONCAT_PARAM,
+    TANH,
+    EMBEDDING,
+    CSR_AGGREGATE,
+    ROTARY,
+    CAUSAL_MASK,
+    SEQUENCE_START,
+    CACHE_ROWS,
+    ARGMAX,
+    SEQUENCE_COMMIT,
 };
 
 // Params_t 生命周期归属问题 Layer 或是 OpSignature
@@ -88,20 +105,21 @@ class Params {
 friend class OpSignature;
 friend class Layer;
 private:
-    Params(): id(detail::next_params_id()), refcnt(1), params(), param_ids(), order() {}
-    ~Params() {
-        for (auto it = params.begin(); it != params.end(); ++it) {
-            delete it->second;
-        }
-        params.clear();
-    }
+    struct Parameter {
+        explicit Parameter(Data_t *value): id(detail::next_param_id()), data(value) {}
+        UINT id;
+        std::unique_ptr<Data_t> data;
+    };
+    using Binding = std::shared_ptr<Parameter>;
+    Params(): id(detail::next_params_id()), refcnt(1), params(), order() {}
+    ~Params() = default;
     Data_t* get(ParamRole role) const {
         auto it = params.find(role);
-        return it == params.end() ? nullptr : it->second;
+        return it == params.end() ? nullptr : it->second->data.get();
     }
     UINT paramId(ParamRole role) const {
-        auto it = param_ids.find(role);
-        return it == param_ids.end() ? INVALID_VALUE_U : it->second;
+        auto it = params.find(role);
+        return it == params.end() ? INVALID_VALUE_U : it->second->id;
     }
     bool has(ParamRole role) const {
         return params.find(role) != params.end();
@@ -120,18 +138,12 @@ private:
     }
 
 public:
-    // 对于重复插入的情况这里默认删除旧对象
     void insert(ParamRole role, Data_t *data) {
-        // 如果该 role 已经存在 先释放旧的对象
         auto it = params.find(role);
         if (it != params.end()) {
-            delete it->second;
-            it->second = data;
-            // 同一个参数槽位替换底层 Data_t 时 保留原有 param_id
+            if (it->second->data.get() != data) it->second->data.reset(data);
         } else {
-            // 新插入
-            params[role] = data;
-            param_ids[role] = detail::next_param_id();
+            params.emplace(role, std::make_shared<Parameter>(data));
             order.push_back(role);
         }
     }
@@ -140,10 +152,7 @@ private:
     UINT id;
     std::atomic<uint32_t> refcnt;
 
-    // 这里的 *Data_t 为实际拥有 负责释放
-    std::unordered_map<ParamRole, Data_t *> params;
-    // param_id 属于“参数槽位”本身 不绑定到底层 Data_t
-    std::unordered_map<ParamRole, UINT> param_ids;
+    std::unordered_map<ParamRole, Binding> params;
     // 参数顺序 (执行 / 序列化用) 保留字段作用
     std::vector<ParamRole> order;
 };
@@ -321,6 +330,8 @@ public:
     OpSignature &setExecDomain(ExecutionDomain domain);
     OpSignature &requireTEE(bool enable = true);
     OpSignature &useLocal(bool enable = true);
+    // Bind before creating the first node; later nodes inherit the same binding.
+    bool shareParameter(ParamRole role, const Layer &source);
 protected:
     void dealParams(Layer *l);
 protected:
@@ -334,6 +345,8 @@ protected:
     // 保存参数指针以获得理论上的最大化灵活性
     BOOL _ownParams;
     Params *_params;
+private:
+    std::unordered_map<ParamRole, Params::Binding> _parameterBindings;
 };
 
 

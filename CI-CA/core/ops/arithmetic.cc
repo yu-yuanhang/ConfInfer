@@ -1,4 +1,5 @@
 #include <arithmetic.h>
+#include <algorithm>
 
 namespace Kernel {
 namespace core {
@@ -75,11 +76,39 @@ void Mul_L::makeOutputs() {
     Value_t* other = _inputs[1];
     EXIT_ERROR_CHECK_EQ(nullptr, input, "Mul input is nullptr");
     EXIT_ERROR_CHECK_EQ(nullptr, other, "Mul other is nullptr");
-    require_same_shape(input->data.shape, other->data.shape, "Mul input shape mismatch");
+    const auto& a = input->data.shape;
+    const auto& b = other->data.shape;
+    const bool scalar = a.size == 1U || b.size == 1U;
+    if (!scalar) require_same_shape(a, b, "Mul input shape mismatch");
+    if (scalar) {
+        EXIT_ERROR_CHECK_NE(DataType::FP32, input->data.dtype, "Mul scalar broadcast requires FP32");
+        EXIT_ERROR_CHECK_NE(DataType::FP32, other->data.dtype, "Mul scalar broadcast requires FP32");
+        for (const DataShape_t* shape : {&a, &b}) {
+            EXIT_ERROR_CHECK_EQ(false, shape->ndim > 0 && shape->ndim <= 6,
+                                "Mul scalar broadcast rank must be 1..6");
+            uint64_t count = 1;
+            for (UINT d = 0; d < shape->ndim; ++d) {
+                EXIT_ERROR_CHECK_EQ(0U, shape->dims[d], "Mul zero dimension");
+                EXIT_ERROR_CHECK_EQ(true, shape->dims[d] > UINT32_MAX / sizeof(float) / count,
+                                    "Mul shape exceeds Image limit");
+                count *= shape->dims[d];
+            }
+            EXIT_ERROR_CHECK_NE(count, shape->size, "Mul shape count mismatch");
+        }
+    }
 
     std::unique_ptr<Value_t> out =
         std::make_unique<Value_t>(PARAM_INTERMEDIATE | PARAM_OWN_DATA);
-    out->copyDescFrom(*input);
+    out->copyDescFrom(a.size == 1U ? *other : *input);
+    if (scalar) {
+        auto& shape = out->data.shape;
+        shape.ndim = std::max(a.ndim, b.ndim);
+        for (UINT d = 0; d < shape.ndim; ++d) {
+            const UINT ad = d < shape.ndim - a.ndim ? 1U : a.dims[d - (shape.ndim - a.ndim)];
+            const UINT bd = d < shape.ndim - b.ndim ? 1U : b.dims[d - (shape.ndim - b.ndim)];
+            shape.dims[d] = std::max(ad, bd);
+        }
+    }
     out->data.flags = PARAM_INTERMEDIATE | PARAM_OWN_DATA;
     out->data.ptr = new(std::nothrow) char[out->data.shape.size * out->data.getTypeSize()];
     EXIT_ERROR_CHECK_EQ(nullptr, out->data.ptr, "Mul output allocation failed");
@@ -305,6 +334,58 @@ Layer &Concat::operator()(Value_t &value) {
     dealParams(l);
     _layers.push_back(l);
     return l->link(value);
+}
+
+ConcatParam::ConcatParam(const std::vector<UINT>& shape, INT axis, bool first)
+    : OpSignature(LayerType::CONCAT_PARAM), _shape(shape), _axis(axis), _first(first) {
+    EXIT_ERROR_CHECK_EQ(true, shape.empty() || shape.size() > 6, "Invalid ConcatParam rank");
+    const INT normalized = axis < 0 ? axis + INT(shape.size()) : axis;
+    EXIT_ERROR_CHECK_EQ(true, normalized < 0 || normalized >= INT(shape.size()), "Invalid ConcatParam axis");
+    auto probe = shape; probe[normalized] = 1;
+    confinfer_concat_param_plan_t plan;
+    EXIT_ERROR_CHECK_EQ(false, confinfer_plan_concat_param(shape.size(), probe.data(), shape.data(), axis, &plan),
+                        "Invalid ConcatParam shape or axis");
+}
+ConcatParam_L::ConcatParam_L(const std::vector<UINT>& shape, INT axis, bool first, OpSignature* op)
+    : Layer(LayerType::CONCAT_PARAM, op), _shape(shape), _axis(axis), _first(first) {}
+Layer& ConcatParam::operator()(Value_t& input) {
+    Layer* l = new(std::nothrow) ConcatParam_L(_shape, _axis, _first, this);
+    EXIT_ERROR_CHECK_EQ(nullptr, l, "ConcatParam allocation failed");
+    dealParams(l); _layers.push_back(l); return l->link(input);
+}
+void ConcatParam_L::makeParams(Params* params) {
+    auto* p = new(std::nothrow) Data_t(PARAM_CONST | PARAM_OWN_DATA);
+    EXIT_ERROR_CHECK_EQ(nullptr, p, "ConcatParam parameter allocation failed");
+    p->shape.ndim = _shape.size(); p->shape.size = 1;
+    for (UINT d = 0; d < _shape.size(); ++d) { p->shape.dims[d] = _shape[d]; p->shape.size *= _shape[d]; }
+    p->ptr = new(std::nothrow) char[p->shape.size * sizeof(float)];
+    EXIT_ERROR_CHECK_EQ(nullptr, p->ptr, "ConcatParam buffer allocation failed");
+    fill_random(p->ptr, p->dtype, p->shape.size, TIMESEED);
+    params->insert(ParamRole::WEIGHT, p);
+}
+confinfer_concat_param_plan_t ConcatParam_L::copyPlan() const {
+    EXIT_ERROR_CHECK_NE(1U, _inputs.size(), "ConcatParam expects one activation");
+    const auto& a = _inputs[0]->data;
+    const auto* p = param(ParamRole::WEIGHT);
+    EXIT_ERROR_CHECK_EQ(nullptr, p, "ConcatParam parameter missing");
+    EXIT_ERROR_CHECK_NE(DataType::FP32, a.dtype, "ConcatParam requires FP32");
+    EXIT_ERROR_CHECK_NE(DataType::FP32, p->dtype, "ConcatParam parameter requires FP32");
+    EXIT_ERROR_CHECK_NE(a.shape.ndim, p->shape.ndim, "ConcatParam rank mismatch");
+    confinfer_concat_param_plan_t plan = {};
+    EXIT_ERROR_CHECK_EQ(false, confinfer_plan_concat_param(a.shape.ndim, a.shape.dims, p->shape.dims, _axis, &plan), "ConcatParam geometry invalid");
+    EXIT_ERROR_CHECK_NE(plan.input_count, a.shape.size, "ConcatParam input count mismatch");
+    EXIT_ERROR_CHECK_NE(plan.parameter_count, p->shape.size, "ConcatParam parameter count mismatch");
+    return plan;
+}
+void ConcatParam_L::makeOutputs() {
+    const auto plan = copyPlan();
+    auto out = std::make_unique<Value_t>(PARAM_INTERMEDIATE | PARAM_OWN_DATA);
+    out->copyDescFrom(*_inputs[0]); out->data.flags = PARAM_INTERMEDIATE | PARAM_OWN_DATA;
+    out->data.shape.dims[plan.axis] += _shape[plan.axis]; out->data.shape.size = plan.output_count;
+    out->data.ptr = new(std::nothrow) char[plan.output_count * sizeof(float)];
+    EXIT_ERROR_CHECK_EQ(nullptr, out->data.ptr, "ConcatParam output allocation failed");
+    out->producer = this; out->output_index = 0; out->kind = OutputKind::Default;
+    _outputs.clear(); _outputs.push_back(std::move(out));
 }
 
 } // namespace core

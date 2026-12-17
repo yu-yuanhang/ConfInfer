@@ -17,12 +17,13 @@ TEE_Result ta_execute_flatten_default(ta_layer_exec_ctx_t *ctx)
     if (!input || !output || !input->data.ptr || !output->data.ptr) {
         return TEE_ERROR_BAD_STATE;
     }
-    if (input->data.byte_size != output->data.byte_size) {
+    if (input->data.byte_size != output->data.byte_size ||
+        input->data.dtype != output->data.dtype ||
+        input->data.layout != CONFINFER_MODEL_IMAGE_LAYOUT_NATIVE ||
+        output->data.layout != CONFINFER_MODEL_IMAGE_LAYOUT_NATIVE) {
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
-    // 当前协议未下发 start_dim / end_dim，先按 REE 默认 Flatten(1, -1) 语义，
-    // 执行阶段只需要透传底层数据，shape 已在注册阶段由 REE 侧算好。
     TEE_MemMove(output->data.ptr, input->data.ptr, input->data.byte_size);
     return TEE_SUCCESS;
 }

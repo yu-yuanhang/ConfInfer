@@ -150,7 +150,9 @@ TEE_Result ta_execute_softmax_fp32(ta_layer_exec_ctx_t *ctx)
                 }
             }
             for (a = 0; a < axis_dim; ++a) {
-                float ex = ta_math_exp_f32(src[(o * axis_dim + a) * inner + i] - max_val);
+                float value = src[(o * axis_dim + a) * inner + i];
+                float ex = value == -__builtin_inff() ? 0.0f :
+                    ta_math_exp_f32(value - max_val);
                 dst[(o * axis_dim + a) * inner + i] = ex;
                 sum += ex;
             }

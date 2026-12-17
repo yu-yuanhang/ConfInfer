@@ -211,8 +211,10 @@ TEEC_Result confinfer_teec_exec_partition(confinfer_teec_client_t *client,
      * 但仍保持原有语义顺序
      * 先写入全部输入 再执行一次 最后读取全部输出
      */
-    if (input_blob_size > CONFINFER_TEEC_CHUNK_BYTES ||
-        output_blob_size > CONFINFER_TEEC_CHUNK_BYTES) {
+    if ((input_blob_size > CONFINFER_TEEC_CHUNK_BYTES ||
+         output_blob_size > CONFINFER_TEEC_CHUNK_BYTES) &&
+        input_blob_size <= CONFINFER_MAX_STAGED_EXEC_BYTES &&
+        output_blob_size <= CONFINFER_MAX_STAGED_EXEC_BYTES) {
         memset(&begin_req, 0, sizeof(begin_req));
         memset(&begin_rsp, 0, sizeof(begin_rsp));
         begin_req.version = CONFINFER_PROTOCOL_VERSION;

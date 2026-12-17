@@ -21,6 +21,8 @@ enum class ModelImageValueRole : uint16_t {
 
 using ModelImageHeader = ::confinfer_model_image_header_t;
 using ModelImagePartitionEntry = ::confinfer_model_image_partition_entry_t;
+using ModelImageParameterView = ::confinfer_model_image_parameter_view_t;
+using ModelImageParameterBinding = ::confinfer_model_image_parameter_binding_t;
 using ModelImageParamDesc = ::confinfer_model_image_param_desc_t;
 using ModelPartitionImageHeader = ::confinfer_partition_image_header_t;
 using ModelImageLayerDesc = ::confinfer_model_image_layer_desc_t;

@@ -11,6 +11,7 @@ namespace core {
 class ReLU;
 class Sigmoid;
 class GELU;
+class Tanh;
 class Dropout;
 class Softmax;
 
@@ -20,6 +21,7 @@ virtual public Layer
 friend class ReLU;
 friend class Sigmoid;
 friend class GELU;
+friend class Tanh;
 friend class Dropout;
 protected:
     UnaryOp_L() = delete;
@@ -74,6 +76,22 @@ public:
     // 是否原地修改输入.
     // 当前框架仅支持 inplace=false.
     explicit GELU(BOOL inplace = false);
+
+    Layer &operator()() = delete;
+    Layer &operator()(Value_t &value);
+
+private:
+    BOOL _inplace;
+};
+
+class Tanh:
+virtual public OpSignature {
+public:
+    Tanh() = delete;
+    ~Tanh();
+    // 是否原地修改输入.
+    // 当前框架仅支持 inplace=false.
+    explicit Tanh(BOOL inplace = false);
 
     Layer &operator()() = delete;
     Layer &operator()(Value_t &value);

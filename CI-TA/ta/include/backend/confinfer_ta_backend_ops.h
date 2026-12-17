@@ -35,12 +35,21 @@ TEE_Result ta_execute_layernorm_fp32_neon_u16_range(
 TEE_Result ta_execute_groupnorm_fp32_neon_u16_range(
     ta_layer_exec_ctx_t *ctx, uint32_t row_begin, uint32_t row_count);
 TEE_Result ta_execute_sigmoid_fp32(ta_layer_exec_ctx_t *ctx);
+TEE_Result ta_execute_slice_reference(ta_layer_exec_ctx_t *ctx);
+TEE_Result ta_execute_slice_range(ta_layer_exec_ctx_t *ctx, uint32_t begin, uint32_t count);
+TEE_Result ta_execute_transpose_reference(ta_layer_exec_ctx_t *ctx);
+TEE_Result ta_execute_transpose_range(ta_layer_exec_ctx_t *ctx, uint32_t begin, uint32_t count);
 TEE_Result ta_execute_gelu_fp32(ta_layer_exec_ctx_t *ctx);
 TEE_Result ta_execute_gelu_fp32_neonfma_u8_range(
+    ta_layer_exec_ctx_t *ctx, uint32_t element_begin, uint32_t element_count);
+TEE_Result ta_execute_tanh_fp32(ta_layer_exec_ctx_t *ctx);
+TEE_Result ta_execute_tanh_fp32_neonfma_u16_range(
     ta_layer_exec_ctx_t *ctx, uint32_t element_begin, uint32_t element_count);
 TEE_Result ta_execute_dropout_fp32(ta_layer_exec_ctx_t *ctx);
 TEE_Result ta_execute_softmax_fp32(ta_layer_exec_ctx_t *ctx);
 TEE_Result ta_execute_add_fp32(ta_layer_exec_ctx_t *ctx);
+TEE_Result ta_execute_mulc_fp32_neon_u8_range(ta_layer_exec_ctx_t *ctx,
+                                            uint32_t begin, uint32_t count);
 TEE_Result ta_execute_mul_fp32(ta_layer_exec_ctx_t *ctx);
 TEE_Result ta_execute_add_fp32_neon_u8_range(ta_layer_exec_ctx_t *ctx,
                                               uint32_t element_begin,
@@ -52,6 +61,12 @@ TEE_Result ta_execute_bias_add_fp32_neon_u8_range(ta_layer_exec_ctx_t *ctx,
                                                    uint32_t element_begin,
                                                    uint32_t element_count);
 TEE_Result ta_execute_bias_add_fp32(ta_layer_exec_ctx_t *ctx);
+TEE_Result ta_execute_sequence(ta_layer_exec_ctx_t*,uint32_t,uint32_t,bool);
+TEE_Result ta_validate_sequence_partition(ta_model_t*,ta_partition_t*);
+TEE_Result ta_execute_causal_mask(ta_layer_exec_ctx_t *ctx, uint32_t begin, uint32_t count, bool optimized);
+TEE_Result ta_execute_rotary(ta_layer_exec_ctx_t *ctx, uint32_t begin, uint32_t count, bool optimized);
+TEE_Result ta_execute_embedding_rows(ta_layer_exec_ctx_t *ctx,uint32_t begin,uint32_t count);
+TEE_Result ta_execute_concat_param_range(ta_layer_exec_ctx_t *ctx, uint32_t begin, uint32_t count);
 TEE_Result ta_execute_concat_fp32(ta_layer_exec_ctx_t *ctx);
 TEE_Result ta_execute_concat_x32_copy_nc_range(ta_layer_exec_ctx_t *ctx,
                                                 uint32_t begin, uint32_t count);

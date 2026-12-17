@@ -7,6 +7,7 @@ UnaryOp_L::~UnaryOp_L() {}
 ReLU::~ReLU() {}
 Sigmoid::~Sigmoid() {}
 GELU::~GELU() {}
+Tanh::~Tanh() {}
 Dropout::~Dropout() {}
 Softmax_L::~Softmax_L() {}
 Softmax::~Softmax() {}
@@ -112,6 +113,19 @@ GELU::GELU(BOOL inplace):
 Layer &GELU::operator()(Value_t &value) {
     EXIT_ERROR_CHECK_EQ(true, _inplace, "GELU inplace=true is unsupported");
     Layer *l = (Layer *) new(std::nothrow) UnaryOp_L(LayerType::GELU, this);
+    EXIT_ERROR_CHECK_EQ(l, nullptr, "(new) heap allocation failed");
+    dealParams(l);
+    _layers.push_back(l);
+    return l->link(value);
+}
+
+Tanh::Tanh(BOOL inplace):
+    OpSignature(LayerType::TANH),
+    _inplace(inplace) {}
+
+Layer &Tanh::operator()(Value_t &value) {
+    EXIT_ERROR_CHECK_EQ(true, _inplace, "Tanh inplace=true is unsupported");
+    Layer *l = (Layer *) new(std::nothrow) UnaryOp_L(LayerType::TANH, this);
     EXIT_ERROR_CHECK_EQ(l, nullptr, "(new) heap allocation failed");
     dealParams(l);
     _layers.push_back(l);

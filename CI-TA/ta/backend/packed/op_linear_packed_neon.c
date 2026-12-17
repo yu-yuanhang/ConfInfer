@@ -4,22 +4,7 @@
 #include <tee_internal_api.h>
 
 #include <backend/confinfer_ta_backend_common.h>
-
-struct confinfer_f32_linear_minmax_params {
-    struct {
-        float min;
-        float max;
-    } scalar;
-};
-
-void confinfer_f32_gemm_minmax_ukernel_1x8__asm_aarch64_neonfma_cortex_a75_prfm(
-    size_t mr, size_t nc, size_t kc, const float *a, size_t a_stride,
-    const float *w, float *c, size_t cm_stride, size_t cn_stride,
-    const struct confinfer_f32_linear_minmax_params *params);
-void confinfer_f32_gemm_minmax_ukernel_4x8__asm_aarch64_neonfma_cortex_a75_prfm(
-    size_t mr, size_t nc, size_t kc, const float *a, size_t a_stride,
-    const float *w, float *c, size_t cm_stride, size_t cn_stride,
-    const struct confinfer_f32_linear_minmax_params *params);
+#include <backend/confinfer_f32_gemm.h>
 
 /*
  * Fixed Cortex-A72 path from XNNPACK xnn_init_f32_gemm_config:
@@ -150,7 +135,7 @@ static TEE_Result execute_linear_fp32_packed_asm_1x8_4x8(
     uint64_t expected_output_count = 0;
     uint64_t expected_packed_bytes = 0;
     const float infinity = __builtin_inff();
-    struct confinfer_f32_linear_minmax_params params = {
+    struct confinfer_f32_gemm_minmax_params params = {
         .scalar = { .min = relu ? 0.0f : -infinity, .max = infinity },
     };
 

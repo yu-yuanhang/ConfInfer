@@ -119,6 +119,11 @@ struct ta_param {
     ta_data_t data;
 };
 
+typedef struct {
+    const float *data;
+    uint32_t byte_size;
+} ta_packed_parameter_binding_t;
+
 struct ta_partition {
     /*
      * 每个 partition 都需要展开 因为执行以 partition 为作用域
@@ -157,6 +162,7 @@ struct ta_partition {
     ta_layer_t *layers;
     ta_value_t *values;
     ta_param_t *params;
+    ta_packed_parameter_binding_t *packed_parameter_bindings;
 };
 
 struct ta_model {
@@ -262,5 +268,7 @@ void *ta_runtime_region_data(ta_model_t *model,
                              uint32_t min_size);
 
 bool ta_model_invocations_are_quiescent(const ta_model_t *model);
+
+TEE_Result ta_validate_phase_groups(const ta_partition_t *partition, uint32_t slots);
 
 #endif

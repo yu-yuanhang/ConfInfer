@@ -2,6 +2,7 @@
 #define __ARITHMETIC_H_CA__
 
 #include <All.h>
+#include <confinfer_concat_param.h>
 #include <core/Layer.h>
 #include <core/Param.h>
 
@@ -192,6 +193,33 @@ public:
 
 private:
     INT _dim;
+};
+
+class ConcatParam;
+class ConcatParam_L : virtual public Layer {
+    friend class ConcatParam;
+protected:
+    ConcatParam_L(const std::vector<UINT>& shape, INT axis, bool first, OpSignature* op);
+    void makeParams(Params*) override;
+    void makeOutputs() override;
+    UINT calcWorkspaceSize() override { return 0; }
+public:
+    INT dim() const { return _axis; }
+    bool parameterFirst() const { return _first; }
+    confinfer_concat_param_plan_t copyPlan() const;
+private:
+    std::vector<UINT> _shape;
+    INT _axis;
+    bool _first;
+};
+class ConcatParam : virtual public OpSignature {
+public:
+    ConcatParam(const std::vector<UINT>& shape, INT axis, bool parameter_first = true);
+    Layer& operator()(Value_t& input);
+private:
+    std::vector<UINT> _shape;
+    INT _axis;
+    bool _first;
 };
 
 } // namespace core

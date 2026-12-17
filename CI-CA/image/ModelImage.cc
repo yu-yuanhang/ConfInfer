@@ -128,6 +128,20 @@ bool ModelImage::valid() const
         return false;
     }
 
+    if (hdr->parameter_view_count > CONFINFER_MODEL_IMAGE_MAX_COMPUTES ||
+        hdr->parameter_binding_count > CONFINFER_MODEL_IMAGE_MAX_COMPUTES ||
+        !align_up_checked(hdr->param_desc_off + param_desc_span,
+                          CONFINFER_MODEL_IMAGE_ALIGNMENT, &expected) ||
+        hdr->parameter_view_off != expected) return false;
+    const size_t view_bytes = size_t(hdr->parameter_view_count) * sizeof(ModelImageParameterView);
+    const size_t binding_bytes = size_t(hdr->parameter_binding_count) * sizeof(ModelImageParameterBinding);
+    if (!range_is_inside<void>(hdr->parameter_view_off, view_bytes, hdr->static_span_size) ||
+        !align_up_checked(size_t(hdr->parameter_view_off) + view_bytes,
+                          CONFINFER_MODEL_IMAGE_ALIGNMENT, &expected) ||
+        hdr->parameter_binding_off != expected ||
+        !range_is_inside<void>(hdr->parameter_binding_off, binding_bytes, hdr->static_span_size)) return false;
+    const auto* views = reinterpret_cast<const ModelImageParameterView*>(
+        _buffer.data() + hdr->parameter_view_off);
     const ModelImagePartitionEntry *entries = partitionTable();
     const ModelImageParamDesc *descs = paramDescs();
     if (hdr->partition_count > 0 && nullptr == entries) {
@@ -136,24 +150,32 @@ bool ModelImage::valid() const
     if (hdr->param_desc_count > 0 && nullptr == descs) {
         return false;
     }
-    size_t param_cursor = 0;
+    size_t param_cursor = 0, state_cursor = 0;
     for (uint32_t i = 0; i < hdr->param_desc_count; ++i) {
-        if (!align_up_checked(param_cursor, CONFINFER_MODEL_IMAGE_ALIGNMENT,
-                              &param_cursor) ||
-            descs[i].data_offset != param_cursor ||
-            descs[i].storage_size < descs[i].byte_size ||
-            param_cursor > hdr->param_data_size ||
-            descs[i].storage_size > hdr->param_data_size - param_cursor) {
-            return false;
-        }
-        param_cursor += descs[i].storage_size;
+        const bool state=descs[i].role==CONFINFER_PARAM_ROLE_STATE;
+        size_t& cursor=state?state_cursor:param_cursor;
+        const size_t size=state?hdr->runtime_span_size:hdr->param_data_size;
+        if (!align_up_checked(cursor, CONFINFER_MODEL_IMAGE_ALIGNMENT,&cursor) ||
+            descs[i].data_offset != cursor || descs[i].storage_size < descs[i].byte_size ||
+            cursor > size || descs[i].storage_size > size-cursor ||
+            (state && descs[i].storage_size!=descs[i].byte_size)) return false;
+        cursor += descs[i].storage_size;
+    }
+    for (uint32_t i = 0; i < hdr->parameter_view_count; ++i) {
+        if (views[i].family != CONFINFER_PARAMETER_VIEW_FP32_GOI_X8 ||
+            views[i].flags || views[i].reserved0 || views[i].reserved1 || !views[i].byte_size ||
+            !align_up_checked(param_cursor, CONFINFER_MODEL_IMAGE_ALIGNMENT, &param_cursor) ||
+            views[i].data_offset != param_cursor || param_cursor > hdr->param_data_size ||
+            views[i].byte_size > hdr->param_data_size - param_cursor) return false;
+        param_cursor += views[i].byte_size;
     }
     if (param_cursor != hdr->param_data_size) {
         return false;
     }
 
-    expected_runtime = hdr->runtime_span_offset;
-    if (!align_up_checked(hdr->param_desc_off + param_desc_span,
+    if(!align_up_checked(state_cursor,CONFINFER_MODEL_IMAGE_PAGE_SIZE,&state_cursor) || state_cursor>hdr->runtime_span_size)return false;
+    expected_runtime = hdr->runtime_span_offset+state_cursor;
+    if (!align_up_checked(size_t(hdr->parameter_binding_off) + binding_bytes,
                           CONFINFER_MODEL_IMAGE_ALIGNMENT, &expected_static)) {
         return false;
     }

@@ -21,12 +21,6 @@ typedef struct {
 
 _Static_assert(sizeof(range_control_t) == 256, "range control cache lines");
 
-enum phase_group_kind {
-    PHASE_GROUP_SINGLE = 0,
-    PHASE_GROUP_CONV_INDIRECTION = 1,
-    PHASE_GROUP_POINTWISE_CHAIN = 2,
-};
-
 typedef struct {
     uint32_t kind;
     uint32_t span;
@@ -98,7 +92,7 @@ static uint32_t divide_round_up(uint32_t value, uint32_t tile)
  * A generic IGEMM indirection tile and every Conv tile with the same M index
  * have a fixed producer-consumer relation.  They may be owned by one slot:
  * table writes and output writes for distinct M tiles never overlap.  The TEE
- * derives and validates this relation from the already validated Image.  The
+ * validates the REE-selected group before any execution.  The
  * compressed depthwise row table deliberately remains a separate phase.
  */
 static bool conv_indirection_group(const ta_partition_t *partition,
@@ -146,7 +140,7 @@ static bool conv_indirection_group(const ta_partition_t *partition,
         owner_tiles != divide_round_up(conv->range[3], conv->tile[1]) ||
         conv_tiles % owner_tiles || owner_tiles > UINT32_MAX - conv_tiles)
         return false;
-    group->kind = PHASE_GROUP_CONV_INDIRECTION;
+    group->kind = CONFINFER_PHASE_CONV_INDIRECTION;
     group->span = 2U;
     group->owner_tiles = owner_tiles;
     group->logical_tiles = owner_tiles + conv_tiles;
@@ -232,45 +226,74 @@ static bool pointwise_chain_group(const ta_partition_t *partition,
                                   uint32_t worker_count,
                                   phase_group_t *group)
 {
-    uint32_t span = 1U;
+    uint32_t span = partition->computes[phase].group_span;
     uint32_t tiles = 0;
 
     if (!partition || !group || worker_count < 2U ||
+        span < 2U || span > partition->compute_count - phase ||
         phase + 1U >= partition->compute_count ||
         !pointwise_edge(partition, phase, phase + 1U))
         return false;
     tiles = ta_backend_compute_tile_count(&partition->computes[phase]);
     if (!tiles || tiles < worker_count) return false;
-    while (phase + span < partition->compute_count &&
-           pointwise_edge(partition, phase + span - 1U, phase + span))
-        ++span;
+    for (uint32_t i = 1U; i < span; ++i)
+        if (!pointwise_edge(partition, phase + i - 1U, phase + i)) return false;
     if (span < 2U || tiles > UINT32_MAX / span) return false;
-    group->kind = PHASE_GROUP_POINTWISE_CHAIN;
+    group->kind = CONFINFER_PHASE_POINTWISE_CHAIN;
     group->span = span;
     group->owner_tiles = tiles;
     group->logical_tiles = tiles * span;
     return true;
 }
 
-static bool build_phase_group(const ta_partition_t *partition, uint32_t phase,
-                              uint32_t worker_count,
-                              phase_group_t *group)
+TEE_Result ta_validate_phase_groups(const ta_partition_t *partition, uint32_t slots)
 {
-    uint32_t tiles = 0;
+    if (!partition || !slots || slots > 4U) return TEE_ERROR_BAD_PARAMETERS;
+    for (uint32_t phase = 0; phase < partition->compute_count;) {
+        const confinfer_model_image_compute_t *head = &partition->computes[phase];
+        phase_group_t checked = {0};
+        if (!head->group_span || head->group_span > partition->compute_count - phase)
+            return TEE_ERROR_BAD_PARAMETERS;
+        switch (head->group_kind) {
+        case CONFINFER_PHASE_SINGLE:
+            if (head->group_span != 1U) return TEE_ERROR_BAD_PARAMETERS;
+            break;
+        case CONFINFER_PHASE_CONV_INDIRECTION:
+            if (head->group_span != 2U ||
+                !conv_indirection_group(partition, phase, slots, &checked))
+                return TEE_ERROR_BAD_PARAMETERS;
+            break;
+        case CONFINFER_PHASE_POINTWISE_CHAIN:
+            if (!pointwise_chain_group(partition, phase, slots, &checked))
+                return TEE_ERROR_BAD_PARAMETERS;
+            break;
+        default: return TEE_ERROR_BAD_PARAMETERS;
+        }
+        for (uint32_t i = 1U; i < head->group_span; ++i)
+            if (partition->computes[phase+i].group_kind ||
+                partition->computes[phase+i].group_span) return TEE_ERROR_BAD_PARAMETERS;
+        phase += head->group_span;
+    }
+    return TEE_SUCCESS;
+}
 
-    if (!partition || !group || phase >= partition->compute_count)
-        return false;
-    TEE_MemFill(group, 0, sizeof(*group));
-    if (conv_indirection_group(partition, phase, worker_count, group))
-        return true;
-    if (pointwise_chain_group(partition, phase, worker_count, group))
-        return true;
-    tiles = ta_backend_compute_tile_count(&partition->computes[phase]);
-    if (!tiles) return false;
-    group->kind = PHASE_GROUP_SINGLE;
-    group->span = 1U;
-    group->owner_tiles = tiles;
-    group->logical_tiles = tiles;
+static bool load_phase_group(const ta_partition_t *partition, uint32_t phase,
+                            phase_group_t *group)
+{
+    if (!partition || !group || phase >= partition->compute_count) return false;
+    const confinfer_model_image_compute_t *head = &partition->computes[phase];
+    group->kind = head->group_kind;
+    group->span = head->group_span;
+    group->owner_tiles = ta_backend_compute_tile_count(head);
+    if (!group->span || group->span > partition->compute_count - phase ||
+        !group->owner_tiles) return false;
+    uint64_t logical = group->owner_tiles;
+    if (group->kind == CONFINFER_PHASE_CONV_INDIRECTION)
+        logical += ta_backend_compute_tile_count(&partition->computes[phase+1U]);
+    else if (group->kind == CONFINFER_PHASE_POINTWISE_CHAIN)
+        logical *= group->span;
+    if (logical > UINT32_MAX) return false;
+    group->logical_tiles = (uint32_t)logical;
     return true;
 }
 
@@ -287,7 +310,7 @@ static TEE_Result execute_group_tile(ta_model_t *model,
         ta_backend_default(), model, partition, phase, owner_tile);
     if (result != TEE_SUCCESS) return result;
     ++*local_tiles;
-    if (group->kind == PHASE_GROUP_CONV_INDIRECTION) {
+    if (group->kind == CONFINFER_PHASE_CONV_INDIRECTION) {
         const uint32_t conv_tiles = ta_backend_compute_tile_count(
             &partition->computes[phase + 1U]);
         const uint32_t outer_tiles = conv_tiles / group->owner_tiles;
@@ -299,7 +322,7 @@ static TEE_Result execute_group_tile(ta_model_t *model,
             if (result != TEE_SUCCESS) return result;
             ++*local_tiles;
         }
-    } else if (group->kind == PHASE_GROUP_POINTWISE_CHAIN) {
+    } else if (group->kind == CONFINFER_PHASE_POINTWISE_CHAIN) {
         for (uint32_t offset = 1U; offset < group->span; ++offset) {
             result = ta_backend_execute_compute_tile(
                 ta_backend_default(), model, partition, phase + offset,
@@ -322,7 +345,7 @@ static TEE_Result execute_ranges(ta_model_t *model, ta_partition_t *partition,
     for (uint32_t phase = 0; phase < partition->compute_count;) {
         confinfer_ta_timer_t barrier_timer;
         phase_group_t group;
-        if (!build_phase_group(partition, phase, control->worker_count, &group))
+        if (!load_phase_group(partition, phase, &group))
             return TEE_ERROR_BAD_PARAMETERS;
         __atomic_store_n(&control->slot_phase[slot], phase + 1U,
                          __ATOMIC_RELEASE);
@@ -531,7 +554,7 @@ TEE_Result confinfer_ta_parallel_execute(void *ctx, uint32_t types,
     }
     for (uint32_t phase = 0; phase < part->compute_count;) {
         phase_group_t group;
-        if (!build_phase_group(part, phase, req->worker_count, &group) ||
+        if (!load_phase_group(part, phase, &group) ||
             planned_tiles > UINT32_MAX - group.logical_tiles) {
             result = TEE_ERROR_BAD_PARAMETERS;
             goto out;

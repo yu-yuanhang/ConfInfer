@@ -7,7 +7,7 @@
 
 #define CONFINFER_MODEL_IMAGE_MAGIC UINT32_C(0x43494d47)
 #define CONFINFER_MODEL_IMAGE_VERSION_MAJOR UINT16_C(1)
-#define CONFINFER_MODEL_IMAGE_VERSION_MINOR UINT16_C(29)
+#define CONFINFER_MODEL_IMAGE_VERSION_MINOR UINT16_C(37)
 #define CONFINFER_PARTITION_IMAGE_MAGIC UINT32_C(0x4350494d)
 #define CONFINFER_MODEL_IMAGE_INVALID_KERNEL_CONFIG_ID UINT32_MAX
 #define CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID UINT32_MAX
@@ -80,6 +80,19 @@ enum confinfer_model_image_kernel_id {
     CONFINFER_MODEL_IMAGE_KERNEL_DWCONV2D_RELU_FP32_9P8C_NEONFMA = 23,
     /* XNNPACK AArch64 standard GELU, rational 12/10, u8. */
     CONFINFER_MODEL_IMAGE_KERNEL_GELU_FP32_NEONFMA_U8 = 24,
+    CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_X32_NEON = 25,
+    CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_BLOCKS = 26,
+    CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_COPY = 27,
+    CONFINFER_MODEL_IMAGE_KERNEL_SLICE_COPY = 28,
+    CONFINFER_MODEL_IMAGE_KERNEL_MULC_FP32_NEON_U8 = 29,
+    CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_PARAM_COPY = 30,
+    CONFINFER_MODEL_IMAGE_KERNEL_TANH_FP32_NEONFMA_U16 = 31,
+    CONFINFER_MODEL_IMAGE_KERNEL_EMBEDDING_FP32_ROWS = 32,
+    CONFINFER_MODEL_IMAGE_KERNEL_CSR_FP32_SPMM = 33,
+    CONFINFER_MODEL_IMAGE_KERNEL_ROTARY_FP32_NEON_U8 = 34,
+    CONFINFER_MODEL_IMAGE_KERNEL_CAUSAL_MASK_FP32_NEON_U16 = 35,
+    CONFINFER_MODEL_IMAGE_KERNEL_SEQUENCE_ROWS = 36,
+    CONFINFER_MODEL_IMAGE_KERNEL_ARGMAX_FP32_NEON_U16 = 37,
 };
 
 /* kernel config 记录可信实现编译时依赖的最小 ISA 集合。 */
@@ -102,6 +115,7 @@ enum confinfer_model_image_memory_region_kind {
     CONFINFER_MODEL_IMAGE_REGION_PARALLEL_CONTROL = 6,
     /* Invocation-local packed right-hand matrices for dynamic MatMul. */
     CONFINFER_MODEL_IMAGE_REGION_MATMUL_PACKED_RHS = 7,
+    CONFINFER_MODEL_IMAGE_REGION_CSR_PACKED = 8,
 };
 
 enum confinfer_model_image_memory_region_storage {
@@ -145,6 +159,7 @@ enum confinfer_model_image_transform_kind {
     CONFINFER_MODEL_IMAGE_TRANSFORM_BUILD_POOL_INDIRECTION = 4,
     /* XNNPACK packw_gemm_gio equivalent for a runtime MatMul RHS. */
     CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_MATMUL_RHS = 5,
+    CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_CSR = 6,
 };
 
 enum confinfer_model_image_transform_phase {
@@ -213,6 +228,10 @@ typedef struct {
     /* Planner and executor share this total slot count, controller included. */
     uint32_t execution_slot_count;
     uint32_t reserved0;
+    uint32_t parameter_view_count;
+    uint32_t parameter_view_off;
+    uint32_t parameter_binding_count;
+    uint32_t parameter_binding_off;
     /* 预留给后续 TrustSpan / 物理连续映射场景。默认 bridge 下不使用。 */
     uint64_t reserved_phys_base;
     uint64_t reserved_phys_size;
@@ -235,7 +254,8 @@ typedef struct {
     uint32_t internal_count;
 } confinfer_model_image_partition_entry_t;
 
-/* 全局参数描述表。真正的参数字节统一存放在顶层 param data area 中。
+/* STATE 的 data_offset 相对 runtime_span_offset，位于各分区之前的模型驻留区。
+ * 其他角色的字节存放在顶层 param data area 中，prepare 后冻结只读。
  * 对 SINGLE_CORE 的 XNNPACK 风格 GEMM 路径
  * storage_size 可能大于 byte_size
  * data_offset 起始区域会在 prepare 中变为多个
@@ -257,6 +277,28 @@ typedef struct {
     uint32_t dims[CONFINFER_VALUE_MAX_DIMS];
     uint32_t layout;
 } confinfer_model_image_param_desc_t;
+
+enum confinfer_parameter_view_family {
+    CONFINFER_PARAMETER_VIEW_FP32_GOI_X8 = 1,
+};
+
+typedef struct {
+    uint32_t weight_id;
+    uint32_t bias_id;
+    uint32_t family;
+    uint32_t flags;
+    uint32_t data_offset;
+    uint32_t byte_size;
+    uint32_t reserved0;
+    uint32_t reserved1;
+} confinfer_model_image_parameter_view_t;
+
+typedef struct {
+    uint32_t partition_id;
+    uint32_t unit_id;
+    uint32_t view_id;
+    uint32_t reserved0;
+} confinfer_model_image_parameter_binding_t;
 
 /* partition 静态镜像头；所有表和 attr offset 都相对此 static blob。 */
 typedef struct {
@@ -428,15 +470,22 @@ typedef struct {
     uint32_t source_size;
 } confinfer_model_image_transform_t;
 
+enum confinfer_model_image_phase_group {
+    CONFINFER_PHASE_SINGLE = 0,
+    CONFINFER_PHASE_CONV_INDIRECTION = 1,
+    CONFINFER_PHASE_POINTWISE_CHAIN = 2,
+};
+
+/* REE selects group heads; members have zero kind/span. TEE validates before execution. */
 typedef struct {
     uint32_t compute_id;
     uint32_t type;
     uint32_t execution_unit_id;
     uint32_t transform_id;
-    uint32_t flags;
+    uint32_t group_kind;
     uint32_t range[4];
     uint32_t tile[2];
-    uint32_t reserved0;
+    uint32_t group_span;
 } confinfer_model_image_compute_t;
 
 /* kernel config 只保存具体路径的执行参数，不保存可解释的任意 post op 链。

@@ -1,4 +1,8 @@
+#include <confinfer_causal_mask.h>
+#include <confinfer_csr.h>
 #include "cpu_ops.h"
+#include <confinfer_embedding.h>
+#include <confinfer_rope.h>
 #include "math/math_utils_cpu.h"
 #include <activation.h>
 #include <arithmetic.h>
@@ -165,6 +169,25 @@ void execute_gelu(core::Layer *layer, core::ExecContext_t *ctx) {
     }
 }
 
+void prepare_tanh(core::Layer *layer) {
+    auto* tanh = checked_layer<core::UnaryOp_L>(layer, "Tanh");
+    EXIT_ERROR_CHECK_EQ(nullptr, tanh->output().data.ptr, "Tanh output ptr is nullptr");
+}
+
+void execute_tanh(core::Layer *layer, core::ExecContext_t *ctx) {
+    (void)ctx;
+    auto* tanh = layer->impl<core::UnaryOp_L>();
+    core::Value_t& input = tanh->input(0);
+    core::Value_t& output = tanh->output();
+    EXIT_ERROR_CHECK_EQ(nullptr, input.data.ptr, "Tanh input ptr is nullptr");
+    const auto* src = static_cast<const FLOAT*>(input.data.ptr);
+    auto* dst = static_cast<FLOAT*>(output.data.ptr);
+    for (UINT i = 0; i < input.data.shape.size; ++i) {
+        const double x = src[i];
+        dst[i] = static_cast<FLOAT>(std::tanh(x));
+    }
+}
+
 void prepare_dropout(core::Layer *layer) {
     auto* dropout = checked_layer<core::UnaryOp_L>(layer, "Dropout");
     EXIT_ERROR_CHECK_EQ(nullptr, dropout->output().data.ptr, "Dropout output ptr is nullptr");
@@ -180,14 +203,66 @@ void execute_dropout(core::Layer *layer, core::ExecContext_t *ctx) {
                 input.data.shape.size * input.data.getTypeSize());
 }
 
+void prepare_slice(core::Layer *layer) {
+    EXIT_ERROR_CHECK_EQ(nullptr, layer->output().data.ptr, "Slice output missing");
+}
+void execute_slice(core::Layer *layer, core::ExecContext_t *ctx) {
+    (void)ctx;
+    const auto* op = dynamic_cast<const core::Slice_L*>(layer);
+    EXIT_ERROR_CHECK_EQ(nullptr, op, "Slice type mismatch");
+    const auto& input = layer->input(0);
+    auto& output = layer->output();
+    const auto* src = static_cast<const char*>(input.data.ptr);
+    auto* dst = static_cast<char*>(output.data.ptr);
+    UINT stride[PARAM_MAX_DIMS] = {0};
+    UINT step = 1;
+    for (UINT d = input.data.shape.ndim; d-- > 0;) {
+        stride[d] = step; step *= input.data.shape.dims[d];
+    }
+    for (UINT i = 0; i < output.data.shape.size; ++i) {
+        UINT remaining = i, offset = 0;
+        for (UINT d = output.data.shape.ndim; d-- > 0;) {
+            offset += (remaining % output.data.shape.dims[d] + op->offsets()[d]) * stride[d];
+            remaining /= output.data.shape.dims[d];
+        }
+        std::memcpy(dst + i * sizeof(float), src + offset * sizeof(float), sizeof(float));
+    }
+}
+
+void prepare_transpose(core::Layer *layer) {
+    EXIT_ERROR_CHECK_EQ(nullptr, layer->output().data.ptr, "Transpose output missing");
+}
+void execute_transpose(core::Layer *layer, core::ExecContext_t *ctx) {
+    (void)ctx;
+    const auto* op = dynamic_cast<const core::Transpose_L*>(layer);
+    EXIT_ERROR_CHECK_EQ(nullptr, op, "Transpose type mismatch");
+    const auto& input = layer->input(0);
+    auto& output = layer->output();
+    const auto* src = static_cast<const char*>(input.data.ptr);
+    auto* dst = static_cast<char*>(output.data.ptr);
+    UINT stride[PARAM_MAX_DIMS] = {0};
+    UINT step = 1;
+    for (UINT d = input.data.shape.ndim; d-- > 0;) {
+        stride[d] = step; step *= input.data.shape.dims[d];
+    }
+    for (UINT i = 0; i < output.data.shape.size; ++i) {
+        UINT remaining = i, offset = 0;
+        for (UINT d = output.data.shape.ndim; d-- > 0;) {
+            offset += (remaining % output.data.shape.dims[d]) * stride[op->permutation()[d]];
+            remaining /= output.data.shape.dims[d];
+        }
+        std::memcpy(dst + i * sizeof(float), src + offset * sizeof(float), sizeof(float));
+    }
+}
+
 void prepare_flatten(core::Layer *layer) {
-    auto* flatten = checked_layer<core::Flatten_L>(layer, "Flatten");
+    auto* flatten = layer;
     EXIT_ERROR_CHECK_EQ(nullptr, flatten->output().data.ptr, "Flatten output ptr is nullptr");
 }
 
 void execute_flatten(core::Layer *layer, core::ExecContext_t *ctx) {
     (void)ctx;
-    auto* flatten = layer->impl<core::Flatten_L>();
+    auto* flatten = layer;
     core::Value_t& input = flatten->input(0);
     core::Value_t& output = flatten->output();
     EXIT_ERROR_CHECK_EQ(nullptr, input.data.ptr, "Flatten input ptr is nullptr");
@@ -257,8 +332,12 @@ void execute_mul(core::Layer *layer, core::ExecContext_t *ctx) {
     FLOAT* dst = static_cast<FLOAT*>(output.data.ptr);
     EXIT_ERROR_CHECK_EQ(nullptr, a, "Mul lhs ptr is nullptr");
     EXIT_ERROR_CHECK_EQ(nullptr, b, "Mul rhs ptr is nullptr");
-    for (UINT i = 0; i < lhs.data.shape.size; ++i) {
-        dst[i] = a[i] * b[i];
+    if (lhs.data.shape.size == rhs.data.shape.size) {
+        for (UINT i = 0; i < lhs.data.shape.size; ++i) dst[i] = a[i] * b[i];
+    } else {
+        const FLOAT* vector = lhs.data.shape.size == 1U ? b : a;
+        const FLOAT scalar = lhs.data.shape.size == 1U ? a[0] : b[0];
+        for (UINT i = 0; i < output.data.shape.size; ++i) dst[i] = vector[i] * scalar;
     }
 }
 
@@ -428,6 +507,53 @@ void execute_linear(core::Layer *layer, core::ExecContext_t *ctx) {
     }
 }
 
+void prepare_concat_param(core::Layer* layer) {
+    checked_layer<core::ConcatParam_L>(layer, "ConcatParam")->copyPlan();
+}
+void execute_concat_param(core::Layer* layer, core::ExecContext_t*) {
+    auto* op = layer->impl<core::ConcatParam_L>();
+    const auto plan = op->copyPlan();
+    confinfer_copy_concat_param(&plan, op->parameterFirst(),
+        static_cast<const float*>(op->input(0).data.ptr),
+        static_cast<const float*>(op->param(core::ParamRole::WEIGHT)->ptr),
+        static_cast<float*>(op->output().data.ptr), 0, plan.tasks);
+}
+
 } // namespace cpu
 } // namespace backend
 } // namespace Kernel
+
+namespace Kernel { namespace backend { namespace cpu {
+void execute_causal_mask(core::Layer* layer, core::ExecContext_t*) {
+    const auto& x=layer->input(0).data;
+    EXIT_ERROR_CHECK_EQ(false,confinfer_causal_mask_reference(static_cast<const float*>(x.ptr),
+        static_cast<const int32_t*>(layer->input(1).data.ptr),*static_cast<const int32_t*>(layer->input(2).data.ptr),
+        static_cast<float*>(layer->output().data.ptr),x.shape.dims[1],x.shape.dims[2],0,x.shape.dims[0]*x.shape.dims[1]),
+        "CausalMask invalid position or length");
+}
+void execute_rotary(core::Layer* layer, core::ExecContext_t*) {
+    const auto& x = layer->input(0).data; const auto& c = layer->input(1).data;
+    confinfer_rope_reference(static_cast<const float*>(x.ptr), static_cast<const float*>(c.ptr),
+        static_cast<float*>(layer->output().data.ptr), x.shape.dims[1], x.shape.dims[2],
+        c.shape.dims[1], 0, x.shape.dims[0]*x.shape.dims[1]);
+}
+void execute_embedding(core::Layer* layer,core::ExecContext_t*) {
+    const auto& x=layer->input(0).data;const auto* w=layer->param(core::ParamRole::WEIGHT);
+    auto& y=layer->output().data;
+    EXIT_ERROR_CHECK_EQ(false,confinfer_embedding_copy(static_cast<const int32_t*>(x.ptr),
+        static_cast<const float*>(w->ptr),static_cast<float*>(y.ptr),w->shape.dims[0],w->shape.dims[1],0,x.shape.size),
+        "Embedding index outside table");
+}
+}}}
+
+namespace Kernel { namespace backend { namespace cpu {
+void execute_csr(core::Layer* layer,core::ExecContext_t*) {
+    const auto& x=layer->input(0).data;auto& y=layer->output().data;
+    auto* rp=static_cast<const int32_t*>(layer->param(core::ParamRole::CSR_ROWPTR)->ptr);
+    auto* col=static_cast<const int32_t*>(layer->param(core::ParamRole::CSR_COLUMNS)->ptr);
+    const auto* weights=layer->param(core::ParamRole::CSR_WEIGHTS);
+    EXIT_ERROR_CHECK_EQ(false,confinfer_csr_indices(rp,col,y.shape.dims[0],x.shape.dims[0],weights->shape.size,x.shape.dims[1]),"CSR indices invalid");
+    confinfer_csr_reference(rp,col,static_cast<const float*>(weights->ptr),static_cast<const float*>(x.ptr),
+        static_cast<float*>(y.ptr),x.shape.dims[1],0,y.shape.dims[0]);
+}
+}}}

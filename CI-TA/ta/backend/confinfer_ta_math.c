@@ -1,9 +1,14 @@
 #include <backend/confinfer_ta_math.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
+#if !defined(__aarch64__)
 static float ta_math_abs_f32(float x)
 {
     return x < 0.0f ? -x : x;
 }
+#endif
 
 float ta_math_neg_inf_f32(void)
 {
@@ -54,6 +59,12 @@ float ta_math_exp_f32(float x)
 
 float ta_math_sqrt_f32(float x)
 {
+#if defined(__aarch64__)
+    /* Reference: XNNPACK f32-vsqrt aarch64-neon-sqrt. */
+    if (x <= 0.0f)
+        return 0.0f;
+    return vget_lane_f32(vsqrt_f32(vdup_n_f32(x)), 0);
+#else
     float guess = 0.0f;
     unsigned i = 0;
 
@@ -70,4 +81,5 @@ float ta_math_sqrt_f32(float x)
         return 0.0f;
     }
     return guess;
+#endif
 }

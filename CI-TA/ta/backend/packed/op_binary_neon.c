@@ -159,3 +159,46 @@ TEE_Result ta_execute_bias_add_fp32_neon_u8_range(ta_layer_exec_ctx_t *ctx,
     }
     return TEE_SUCCESS;
 }
+
+/* Reference: XNNPACK f32-vmulc neon u8; bounded tail staging. */
+TEE_Result ta_execute_mulc_fp32_neon_u8_range(ta_layer_exec_ctx_t *ctx,
+                                            uint32_t begin, uint32_t count)
+{
+    if (TEE_SUCCESS != ta_backend_require_layer_io(ctx, 2, 1))
+        return TEE_ERROR_BAD_PARAMETERS;
+    const ta_value_t *a = ta_backend_input(ctx, 0);
+    const ta_value_t *b = ta_backend_input(ctx, 1);
+    ta_value_t *out = ta_backend_output(ctx, 0);
+    if (!a || !b || !out || !a->data.ptr || !b->data.ptr || !out->data.ptr ||
+        a->data.dtype != CONFINFER_DTYPE_FP32 || b->data.dtype != CONFINFER_DTYPE_FP32 ||
+        out->data.dtype != CONFINFER_DTYPE_FP32)
+        return TEE_ERROR_BAD_PARAMETERS;
+    if (a->data.shape.elem_count == 1U) {
+        const ta_value_t *swap = a; a = b; b = swap;
+    }
+    if (b->data.shape.elem_count != 1U ||
+        a->data.shape.elem_count != out->data.shape.elem_count || !count ||
+        begin > out->data.shape.elem_count || count > out->data.shape.elem_count - begin)
+        return TEE_ERROR_BAD_PARAMETERS;
+    const float *src = (const float *)a->data.ptr + begin;
+    float *dst = (float *)out->data.ptr + begin;
+    const float32x4_t vb = vld1q_dup_f32((const float *)b->data.ptr);
+    while (count >= 8U) {
+        const float32x4_t a0 = vld1q_f32(src);
+        const float32x4_t a1 = vld1q_f32(src + 4);
+        vst1q_f32(dst, vmulq_f32(a0, vb));
+        vst1q_f32(dst + 4, vmulq_f32(a1, vb));
+        src += 8; dst += 8; count -= 8;
+    }
+    if (count >= 4U) {
+        vst1q_f32(dst, vmulq_f32(vld1q_f32(src), vb));
+        src += 4; dst += 4; count -= 4;
+    }
+    if (count) {
+        float tail[4] = {0};
+        for (uint32_t i = 0; i < count; ++i) tail[i] = src[i];
+        vst1q_f32(tail, vmulq_f32(vld1q_f32(tail), vb));
+        for (uint32_t i = 0; i < count; ++i) dst[i] = tail[i];
+    }
+    return TEE_SUCCESS;
+}

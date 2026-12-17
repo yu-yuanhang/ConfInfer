@@ -20,6 +20,7 @@ uint8_t *ta_runtime_partition_region_data(
 ta_param_t *ta_runtime_find_layer_param_by_role(ta_partition_t *part,
                                                 ta_layer_t *layer,
                                                 uint32_t role);
+TEE_Result ta_runtime_prepare_parameter_views(ta_model_t *model);
 TEE_Result ta_runtime_apply_prepare_transforms(ta_model_t *model,
                                                ta_partition_t *part);
 

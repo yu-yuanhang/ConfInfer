@@ -56,8 +56,9 @@ void inspect(Kernel::image::ModelImage& image)
                      "compute plan omits an execution phase");
     for (uint32_t i = 0; i < view.header->compute_count; ++i) {
         const auto& compute = view.computes[i];
-        require_contract(compute.compute_id == i && compute.flags == 0U &&
-                             compute.reserved0 == 0U &&
+        require_contract(compute.compute_id == i &&
+                             compute.group_kind <= CONFINFER_PHASE_POINTWISE_CHAIN &&
+                             compute.group_span <= view.header->compute_count - i &&
                              compute.execution_unit_id <
                                  view.header->execution_unit_count,
                          "compute descriptor identity is invalid");
@@ -174,6 +175,20 @@ void run_compute_range_contract_test()
     reject(*bridge, bad_range, "zero compute range");
     reject(*bridge, bad_tile, "zero compute tile");
     reject(*bridge, bad_transform, "out-of-range transform");
+    for (uint32_t variant = 0; variant < 6; ++variant) {
+        auto bad = valid; auto v = tables(bad);
+        uint32_t head = 0;
+        while (head < v.header->compute_count &&
+               v.computes[head].group_kind != CONFINFER_PHASE_CONV_INDIRECTION) ++head;
+        require_contract(head < v.header->compute_count, "missing planned Conv group");
+        if (variant == 0) v.computes[head].group_span = v.header->compute_count + 1U;
+        if (variant == 1) v.computes[head].group_kind = UINT32_MAX;
+        if (variant == 2) v.computes[head].group_span = 0;
+        if (variant == 3) v.computes[head + 1U].group_span = 1;
+        if (variant == 4) v.computes[head].group_kind = CONFINFER_PHASE_POINTWISE_CHAIN;
+        if (variant == 5) v.computes[head].group_span = 1;
+        reject(*bridge, bad, "invalid phase group");
+    }
     require_contract(bridge->loadModelImage(kModelId, valid),
                      "TEE rejected the valid compute Image");
     require_contract(bridge->unloadModel(kModelId, true),
