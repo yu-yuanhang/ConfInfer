@@ -113,11 +113,26 @@ void run_model_008_pythia(){
             <<" build_ms="<<resident::ms()-build_start<<" partitions="<<image.header()->partition_count<<" slots="<<cfg.slots<<std::endl;
         EXIT_ERROR_CHECK_EQ(true,image.size()>416ULL*1024*1024,"Pythia native-VA Image admission limit");
         std::map<UINT,UINT> paths;
+        UINT direct_k=0,direct_v=0;
         for(UINT pi=0;pi<image.header()->partition_count;++pi){const auto* base=image.data()+image.partitionTable()[pi].static_off;
             const auto* ph=reinterpret_cast<const confinfer_partition_image_header_t*>(base);
             const auto* u=reinterpret_cast<const confinfer_model_image_execution_unit_t*>(base+ph->execution_unit_off);
             const auto* k=reinterpret_cast<const confinfer_model_image_kernel_config_t*>(base+ph->kernel_config_off);
-            for(UINT j=0;j<ph->execution_unit_count;++j)++paths[k[u[j].kernel_config_id].kernel_id];}
+            for(UINT j=0;j<ph->execution_unit_count;++j)++paths[k[u[j].kernel_config_id].kernel_id];
+            const auto* c=reinterpret_cast<const confinfer_model_image_compute_t*>(base+ph->compute_off);
+            const auto* t=reinterpret_cast<const confinfer_model_image_transform_t*>(base+ph->transform_off);
+            for(UINT j=0;j<ph->compute_count;++j){
+                if(c[j].type!=CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_PACK_1D || !c[j].range[3]) continue;
+                EXIT_ERROR_CHECK_NE(H*c[j].tile[0],c[j].range[0],"KV pack must assign whole heads");
+                if(t[c[j].transform_id].flags==CONFINFER_MATMUL_RHS_GOI) ++direct_k;
+                else ++direct_v;
+            }
+        }
+        const UINT expected=cfg.profile==resident::Profile::REFERENCE?0U:2U*L;
+        EXIT_ERROR_CHECK_NE(expected,direct_k,"Pythia K view count");
+        EXIT_ERROR_CHECK_NE(expected,direct_v,"Pythia V view count");
+        std::cout<<"[model-008-cache] profile="<<cfg.name<<" direct_k="<<direct_k
+                 <<" direct_v="<<direct_v<<std::endl;
         std::cout<<"[model-008-kernels] profile="<<cfg.name;
         for(const auto& path:paths)std::cout<<" kernel_"<<path.first<<"="<<path.second;
         std::cout<<std::endl;

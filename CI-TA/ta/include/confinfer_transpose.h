@@ -5,6 +5,15 @@
 #include <string.h>
 
 #define CONFINFER_TRANSPOSE_DIMS 6U
+#define CONFINFER_TRANSPOSE_X32_TILE 32U
+
+/* NCHW -> NHWC is a batch of C by HW transposes. */
+static inline uint32_t confinfer_x32_blocks(uint32_t length)
+{
+    return length / CONFINFER_TRANSPOSE_X32_TILE +
+           (length % CONFINFER_TRANSPOSE_X32_TILE != 0);
+}
+
 enum confinfer_transpose_path {
     CONFINFER_TRANSPOSE_COPY = 0,
     CONFINFER_TRANSPOSE_X32 = 1,
@@ -76,7 +85,7 @@ static inline bool confinfer_plan_transpose(uint32_t rank, const uint32_t *dims,
     }
     plan->tile[0] = plan->tile[1] = 1;
     if (plan->path == CONFINFER_TRANSPOSE_X32) {
-        plan->tile[0] = plan->tile[1] = 32;
+        plan->tile[0] = plan->tile[1] = CONFINFER_TRANSPOSE_X32_TILE;
     } else if (n > 1) {
         uint32_t target = 65536U / element_bytes;
         if (!target) target = 1;

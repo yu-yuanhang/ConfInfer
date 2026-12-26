@@ -78,13 +78,14 @@ void run_attention(UINT batch, UINT tokens, UINT heads, UINT depth) {
         Network network(graph); network.prepare(); validate_all_tee_plan(network);
         image::ModelImagePlanner planner;
         auto plan=planner.makePlan(network.partGraph().parts(),cfg.profile,{},0,cfg.slots);
-        UINT matmuls=0, rhs_packs=0, packed_regions=0;
+        UINT matmuls=0, rhs_packs=0, packed_regions=0, goi=0;
         UINT expected_bytes=batch*heads*std::max(((tokens+7)/8)*(depth+1)*8,((depth+7)/8)*(tokens+1)*8)*sizeof(float);
         for (const auto& part:network.partGraph().parts()) {
             const auto* pp=plan.findPartition(part.id()); if (!pp) continue;
             for (const auto& tr:pp->transforms) {
                 if (tr.kind!=CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_MATMUL_RHS) continue;
                 ++rhs_packs;
+                goi += tr.flags == CONFINFER_MATMUL_RHS_GOI;
                 EXIT_ERROR_CHECK_NE(CONFINFER_MODEL_IMAGE_TRANSFORM_EXECUTE,tr.phase,"Attention RHS must repack during execute");
             }
             for (const auto& region:pp->memory_regions) {
@@ -95,6 +96,8 @@ void run_attention(UINT batch, UINT tokens, UINT heads, UINT depth) {
             for (const auto& unit:pp->units)
                 if (pp->kernel_configs.at(unit.kernel_config_id).kernel_id==CONFINFER_MODEL_IMAGE_KERNEL_MATMUL_FP32_PACKED_NEON_4X8) ++matmuls;
         }
+        EXIT_ERROR_CHECK_NE(cfg.profile!=Profile::REFERENCE && depth%4U==0 ? 1U : 0U,
+                            goi, "Attention RHS transpose selection");
         EXIT_ERROR_CHECK_NE(cfg.profile==Profile::REFERENCE?0U:2U,matmuls,"Attention packed MatMul paths");
         EXIT_ERROR_CHECK_NE(cfg.profile==Profile::REFERENCE?0U:2U,rhs_packs,"Attention dynamic pack count");
         EXIT_ERROR_CHECK_NE(cfg.profile==Profile::REFERENCE?0U:1U,packed_regions,"Attention shared packed workspace");

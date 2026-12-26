@@ -414,6 +414,24 @@ TEEC_Result confinfer_teec_parallel_execute(
     confinfer_parallel_execute_rsp_t *rsp,
     uint32_t *err_origin)
 {
+    return confinfer_teec_parallel_execute_profiled(
+        client, req, input_blob, input_blob_size, output_blob, output_blob_size,
+        rsp, NULL, err_origin);
+}
+
+TEEC_Result confinfer_teec_parallel_execute_profiled(
+    confinfer_teec_client_t *client,
+    const confinfer_parallel_execute_req_t *req,
+    const void *input_blob,
+    size_t input_blob_size,
+    void *output_blob,
+    size_t output_blob_size,
+    confinfer_parallel_execute_rsp_t *rsp,
+    confinfer_wait_stats_t *waits,
+    uint32_t *err_origin)
+{
+    confinfer_parallel_execute_profile_t profile = { 0 };
+    TEEC_Result result;
     confinfer_teec_memref_t mem0;
     confinfer_teec_memref_t mem1;
     confinfer_teec_memref_t mem2;
@@ -434,13 +452,20 @@ TEEC_Result confinfer_teec_parallel_execute(
     mem1.size = input_blob_size;
     mem2.buffer = output_blob;
     mem2.size = output_blob_size;
-    mem3.buffer = rsp;
-    mem3.size = sizeof(*rsp);
-    return confinfer_teec_invoke_command(
+    mem3.buffer = &profile;
+    mem3.size = waits ? sizeof(profile) : sizeof(*rsp);
+    result = confinfer_teec_invoke_command(
         client, TA_CONFINFER_CMD_PARALLEL_EXECUTE,
         TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_TEMP_INPUT,
                          TEEC_MEMREF_TEMP_OUTPUT, TEEC_MEMREF_TEMP_OUTPUT),
         &mem0, &mem1, &mem2, &mem3, err_origin);
+    *rsp = profile.response;
+    if (result == TEEC_SUCCESS && waits) {
+        /* 旧 TA 未返回统计时，避免把缺失的计数误判为零次等待。 */
+        if (mem3.size != sizeof(profile)) return TEEC_ERROR_NOT_SUPPORTED;
+        *waits = profile.waits;
+    }
+    return result;
 }
 
 TEEC_Result confinfer_teec_parallel_worker(
@@ -449,6 +474,19 @@ TEEC_Result confinfer_teec_parallel_worker(
     confinfer_parallel_worker_rsp_t *rsp,
     uint32_t *err_origin)
 {
+    return confinfer_teec_parallel_worker_profiled(
+        client, req, rsp, NULL, err_origin);
+}
+
+TEEC_Result confinfer_teec_parallel_worker_profiled(
+    confinfer_teec_client_t *client,
+    const confinfer_parallel_worker_req_t *req,
+    confinfer_parallel_worker_rsp_t *rsp,
+    confinfer_wait_stats_t *waits,
+    uint32_t *err_origin)
+{
+    confinfer_parallel_worker_profile_t profile = { 0 };
+    TEEC_Result result;
     confinfer_teec_memref_t mem0;
     confinfer_teec_memref_t mem1;
 
@@ -458,13 +496,20 @@ TEEC_Result confinfer_teec_parallel_worker(
     }
     mem0.buffer = (void *)req;
     mem0.size = sizeof(*req);
-    mem1.buffer = rsp;
-    mem1.size = sizeof(*rsp);
-    return confinfer_teec_invoke_command(
+    mem1.buffer = &profile;
+    mem1.size = waits ? sizeof(profile) : sizeof(*rsp);
+    result = confinfer_teec_invoke_command(
         client, TA_CONFINFER_CMD_PARALLEL_WORKER,
         TEEC_PARAM_TYPES(TEEC_MEMREF_TEMP_INPUT, TEEC_MEMREF_TEMP_OUTPUT,
                          TEEC_NONE, TEEC_NONE),
         &mem0, &mem1, NULL, NULL, err_origin);
+    *rsp = profile.response;
+    if (result == TEEC_SUCCESS && waits) {
+        /* 旧 TA 未返回统计时，避免把缺失的计数误判为零次等待。 */
+        if (mem1.size != sizeof(profile)) return TEEC_ERROR_NOT_SUPPORTED;
+        *waits = profile.waits;
+    }
+    return result;
 }
 
 static TEEC_Result invoke_shared_image_command(

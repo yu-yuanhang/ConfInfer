@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <tee_internal_api.h>
 
+#include <backend/confinfer_mask_backend.h>
 #include <backend/confinfer_ta_backend_common.h>
 #include <backend/confinfer_f32_gemm.h>
 
@@ -47,10 +48,9 @@ TEE_Result ta_pack_linear_fp32_packed_neon_4x8(const float *weights,
             (uint64_t)tile_index * (in_features + 1U) * nr;
         uint32_t k = 0;
 
-        if (channel_count != nr) {
-            TEE_MemFill(scratch, 0, (size_t)scratch_bytes_required);
-        }
-        TEE_MemMove(scratch, source, (size_t)(source_elements * sizeof(float)));
+        ta_copy_bytes(scratch, source, (size_t)(source_elements * sizeof(float)));
+        if (channel_count < nr)
+            ta_fill_fp32_neon(scratch + source_elements, (size_t)(nr - channel_count) * in_features, 0.0f);
 
         if (bias && channel_count == nr) {
             vst1q_f32(block, vld1q_f32(bias + channel_begin));

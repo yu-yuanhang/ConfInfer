@@ -24,6 +24,6 @@ TEE_Result ta_execute_flatten_default(ta_layer_exec_ctx_t *ctx)
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
-    TEE_MemMove(output->data.ptr, input->data.ptr, input->data.byte_size);
+    ta_copy_bytes(output->data.ptr, input->data.ptr, input->data.byte_size);
     return TEE_SUCCESS;
 }

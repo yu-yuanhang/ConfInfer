@@ -1,5 +1,6 @@
 #include <bridges/ExecBridge_TEE.h>
 
+#include <sched.h>
 #include <cerrno>
 #include <algorithm>
 #include <chrono>
@@ -214,6 +215,8 @@ bool ExecBridge_TEE::executePartitionParallel(
     const uint32_t worker_count = parallelWorkerCount();
     std::vector<uint32_t> extra_worker_tiles(worker_count - 1U, 0U);
     std::vector<uint64_t> extra_worker_teec_ns(worker_count - 1U, 0U);
+    ParallelInvocationCompletion slots[CONFINFER_PARALLEL_MAX_WORKERS]{};
+    auto &controller = slots[0];
     uint64_t extra_dispatch_ns = 0;
     uint64_t join_ns = 0;
     uint64_t controller_teec_ns = 0;
@@ -252,12 +255,14 @@ bool ExecBridge_TEE::executePartitionParallel(
     execute_req.output_count = io_blob.output_count;
     execute_req.output_bytes = io_blob.output_bytes;
     if (workers_ok) {
+        controller.cpu_before = sched_getcpu();
         const auto begin = std::chrono::steady_clock::now();
-        result = confinfer_teec_parallel_execute(
+        result = confinfer_teec_parallel_execute_profiled(
             client(), &execute_req, io_blob.input_data,
             io_blob.input_bytes, io_blob.output_data,
-            io_blob.output_bytes, &execute_rsp, &err_origin);
+            io_blob.output_bytes, &execute_rsp, &controller.waits, &err_origin);
         const auto end = std::chrono::steady_clock::now();
+        controller.cpu_after = sched_getcpu();
         controller_teec_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin)
                 .count());
@@ -267,7 +272,7 @@ bool ExecBridge_TEE::executePartitionParallel(
 
     for (uint32_t slot = 0; slot + 1U < worker_count; ++slot) {
         if (!worker_pool->invocationOutstanding(slot)) continue;
-        ParallelInvocationCompletion completion{};
+        auto &completion = slots[slot + 1U];
         const auto join_begin = std::chrono::steady_clock::now();
         const bool waited = worker_pool->waitInvocation(slot, &completion);
         const auto join_end = std::chrono::steady_clock::now();
@@ -319,6 +324,14 @@ bool ExecBridge_TEE::executePartitionParallel(
     const uint64_t invocation_ns = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             invocation_end - invocation_begin).count());
+    // 汇合后才打印，避免串口阻塞改变其他线程的屏障等待次数。
+    const auto print_stats = [](const ParallelInvocationCompletion &slot) {
+        std::cout << " cpu_before=" << slot.cpu_before
+                  << " cpu_after=" << slot.cpu_after
+                  << " wait_entry=" << slot.waits.entry
+                  << " wait_barrier=" << slot.waits.barrier
+                  << " wait_exit=" << slot.waits.exit << std::endl;
+    };
     std::cout << "[confinfer][parallel-perf] workers=" << worker_count
               << " mode=tee-resident"
               << " computes=" << execute_rsp.compute_count
@@ -334,13 +347,13 @@ bool ExecBridge_TEE::executePartitionParallel(
               << " extra_teec_us="
               << std::accumulate(extra_worker_teec_ns.begin(),
                                  extra_worker_teec_ns.end(), uint64_t{0}) / 1000U
-              << " join_wait_us=" << join_ns / 1000U
-              << std::endl;
+              << " join_wait_us=" << join_ns / 1000U;
+    print_stats(controller);
     for (uint32_t slot = 0; slot < extra_worker_tiles.size(); ++slot) {
         std::cout << "[confinfer][parallel-slot] slot=" << slot + 1U
                   << " tiles=" << extra_worker_tiles[slot]
-                  << " teec_us=" << extra_worker_teec_ns[slot] / 1000U
-                  << std::endl;
+                  << " teec_us=" << extra_worker_teec_ns[slot] / 1000U;
+        print_stats(slots[slot + 1U]);
     }
     return true;
 }

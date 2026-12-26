@@ -61,25 +61,28 @@ TEE_Result ta_execute_bias_add_fp32_neon_u8_range(ta_layer_exec_ctx_t *ctx,
                                                    uint32_t element_begin,
                                                    uint32_t element_count);
 TEE_Result ta_execute_bias_add_fp32(ta_layer_exec_ctx_t *ctx);
-TEE_Result ta_execute_sequence(ta_layer_exec_ctx_t*,uint32_t,uint32_t,bool);
+TEE_Result ta_execute_sequence(ta_layer_exec_ctx_t*,uint32_t,uint32_t,bool,bool);
 TEE_Result ta_validate_sequence_partition(ta_model_t*,ta_partition_t*);
 TEE_Result ta_execute_causal_mask(ta_layer_exec_ctx_t *ctx, uint32_t begin, uint32_t count, bool optimized);
 TEE_Result ta_execute_rotary(ta_layer_exec_ctx_t *ctx, uint32_t begin, uint32_t count, bool optimized);
 TEE_Result ta_execute_embedding_rows(ta_layer_exec_ctx_t *ctx,uint32_t begin,uint32_t count);
 TEE_Result ta_execute_concat_param_range(ta_layer_exec_ctx_t *ctx, uint32_t begin, uint32_t count);
 TEE_Result ta_execute_concat_fp32(ta_layer_exec_ctx_t *ctx);
+TEE_Result ta_execute_concat_append_x32(ta_layer_exec_ctx_t *ctx,
+                                        uint32_t begin, uint32_t count, bool split);
 TEE_Result ta_execute_concat_x32_copy_nc_range(ta_layer_exec_ctx_t *ctx,
-                                                uint32_t begin, uint32_t count);
+                                                uint32_t begin, uint32_t count,
+                                                bool contiguous);
 TEE_Result ta_execute_flatten_default(ta_layer_exec_ctx_t *ctx);
 TEE_Result ta_execute_matmul_fp32(ta_layer_exec_ctx_t *ctx);
-TEE_Result ta_pack_matmul_rhs_fp32_gio_8(const float *rhs, uint32_t batch,
+TEE_Result ta_pack_matmul_rhs_fp32_x8(const float *rhs, bool goi, uint32_t batch, uint32_t valid_rows,
                                          uint32_t k, uint32_t n,
                                          float *packed, uint32_t packed_bytes,
                                          uint32_t block_begin,
                                          uint32_t block_count);
 TEE_Result ta_execute_matmul_fp32_packed_neon_4x8_range(
     ta_layer_exec_ctx_t *ctx, const float *packed_rhs,
-    uint32_t packed_rhs_bytes, uint32_t batch_begin, uint32_t batch_size,
+    uint32_t packed_rhs_bytes, bool goi, bool cache, uint32_t batch_begin, uint32_t batch_size,
     uint32_t n_begin, uint32_t n_size, uint32_t m_begin, uint32_t m_size);
 TEE_Result ta_execute_linear_fp32(ta_layer_exec_ctx_t *ctx);
 TEE_Result ta_pack_linear_fp32_packed_neon_4x8(const float *weights,
@@ -124,8 +127,8 @@ TEE_Result ta_transform_conv2d_fp32_nchw_to_nhwc_range(
     uint32_t channels,
     uint32_t height,
     uint32_t width,
-    uint32_t element_begin,
-    uint32_t element_size);
+    uint32_t block,
+    uint32_t side);
 TEE_Result ta_build_conv2d_fp32_indirection_range(
     const confinfer_model_image_conv_attr_t *attr,
     const ta_value_t *input,
@@ -172,6 +175,8 @@ TEE_Result ta_execute_dwconv2d_fp32_9p8c_range(
     bool relu_clamp);
 TEE_Result ta_execute_maxpool2d_fp32(ta_layer_exec_ctx_t *ctx);
 TEE_Result ta_execute_avgpool2d_fp32(ta_layer_exec_ctx_t *ctx);
+TEE_Result ta_execute_adaptive_pool_reduce(ta_layer_exec_ctx_t *ctx,
+                                           uint32_t begin, uint32_t count);
 TEE_Result ta_execute_maxpool2d_fp32_range(ta_layer_exec_ctx_t *ctx,
                                            uint32_t output_begin,
                                            uint32_t output_count);

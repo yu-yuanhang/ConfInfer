@@ -6,6 +6,96 @@
 using namespace Kernel;using namespace Kernel::core;
 namespace confinfer_demo {
 namespace {
+void cache_pack_oracle(const resident::Config& cfg) {
+    constexpr UINT C=9,H=4,D=12;
+    CacheRows key(C,H,D), value(C,H,D);
+    struct Entry {
+        Transpose transpose{{0,2,1}};
+        MatMul score, context;
+        Value_t rows, positions, valid{{1},DataType::INT32}, query{{H,1,D}}, weights{{H,1,C}};
+        UINT scores, contexts;
+        std::unique_ptr<Graph> graph;
+
+        Entry(UINT n, CacheRows& key, CacheRows& value)
+            : rows({n,H,D}), positions({n},DataType::INT32) {
+            auto& k=key(rows,positions,valid);
+            auto& v=value(rows,positions,valid);
+            auto& kt=transpose(k.output());
+            auto& qk=score(query,kt.output());
+            auto& pv=context(weights,v.output());
+            for (auto* l : {&k,&v,&kt,&qk,&pv}) l->requireTEE();
+            scores=qk.output().id;
+            contexts=pv.output().id;
+            graph=std::make_unique<Graph>(
+                std::initializer_list<GraphInputSlot>{{"rows",rows},{"positions",positions},
+                    {"valid",valid},{"query",query},{"weights",weights}},
+                std::initializer_list<GraphOutputSlot>{{"scores",qk.output()},{"context",pv.output()}});
+            for (auto* x : {&rows,&positions,&valid,&query,&weights}) x->alloc();
+            auto* q=static_cast<float*>(query.data.ptr);
+            for (UINT i=0;i<H*D;++i) q[i]=float(i%D==0);
+            std::fill_n(static_cast<float*>(weights.data.ptr),H*C,1.0f);
+        }
+    };
+    Entry pre(3,key,value), dec(1,key,value);
+    resident::Session session(*pre.graph,*dec.graph,cfg);
+    auto image=session.build();
+    if (cfg.profile==resident::Profile::DYNAMIC_DATA) {
+        for (UINT test=0;test<3;++test) {
+            auto bad=image;
+            auto* base=bad.partitionStatic(bad.partitionTable()[0]);
+            auto* ph=reinterpret_cast<confinfer_partition_image_header_t*>(base);
+            auto* c=reinterpret_cast<confinfer_model_image_compute_t*>(base+ph->compute_off);
+            std::vector<confinfer_model_image_compute_t*> packs;
+            for (UINT j=0;j<ph->compute_count;++j)
+                if (c[j].type==CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_PACK_1D && c[j].range[3])
+                    packs.push_back(c+j);
+            EXIT_ERROR_CHECK_NE(2U,packs.size(),"Missing direct cache packing");
+            if (!test) packs[1]->range[3]=packs[0]->range[3];
+            else if (test == 1) packs[0]->tile[0]=0;
+            else {
+                auto* transforms = reinterpret_cast<confinfer_model_image_transform_t*>(base + ph->transform_off);
+                transforms[packs[1]->transform_id].byte_size -= sizeof(uint32_t);
+            }
+            auto bridge=bridges::createCompiledTEEBridge();
+            EXIT_ERROR_CHECK_EQ(false,bridge->open(),"Cache bridge open");
+            UINT effective=0;
+            EXIT_ERROR_CHECK_EQ(false,bridge->configureParallelWorkers(1,&effective),"Cache workers");
+            EXIT_ERROR_CHECK_EQ(true,bridge->loadModelImage(session.model,bad),"Invalid cache plan accepted");
+            bridge->close();
+        }
+    }
+    session.load(image);
+    for (UINT step=0;step<=C-2;++step) {
+        const bool reset=step==C-2;
+        const UINT length=reset?3:step+3, n=length==3?3:1;
+        auto& e=n==3?pre:dec;
+        auto row=[&](UINT t,UINT h,UINT j){return float(1+100*t+10*h+j+(reset?1000:0));};
+        *static_cast<int32_t*>(e.valid.data.ptr)=length;
+        for (UINT i=0;i<n;++i) {
+            const UINT pos=length-n+i;
+            static_cast<int32_t*>(e.positions.data.ptr)[i]=pos;
+            for (UINT h=0;h<H;++h) for (UINT j=0;j<D;++j)
+                static_cast<float*>(e.rows.data.ptr)[(i*H+h)*D+j]=row(pos,h,j);
+        }
+        std::map<UINT,std::vector<uint8_t>> out;
+        EXIT_ERROR_CHECK_EQ(false,session.run(n==3?0:1,{{e.rows.id,&e.rows},{e.positions.id,&e.positions},
+            {e.valid.id,&e.valid},{e.query.id,&e.query},{e.weights.id,&e.weights}},out),"Cache pack step");
+        const auto* scores=reinterpret_cast<const float*>(out.at(e.scores).data());
+        const auto* context=reinterpret_cast<const float*>(out.at(e.contexts).data());
+        for (UINT h=0;h<H;++h) {
+            for (UINT t=0;t<C;++t)
+                EXIT_ERROR_CHECK_NE((t<length?row(t,h,0):0.0f),scores[h*C+t],"K cache suffix");
+            for (UINT j=0;j<D;++j) {
+                float sum=0;
+                for (UINT t=0;t<length;++t) sum+=row(t,h,j);
+                EXIT_ERROR_CHECK_NE(sum,context[h*D+j],"V cache prefix sum");
+            }
+        }
+    }
+    session.unload();
+    std::cout<<"[cache-pack-223] profile="<<cfg.name<<" passed lengths=3..9,3"<<std::endl;
+}
+
 void failed_decode(const resident::Config& cfg){
     SequenceStart start(4);SequenceCommit commit(4);Embedding embedding(2,1);Linear linear(1,3,true);ArgMax max;
     Value_t a({1},DataType::INT32),b({1},DataType::INT32),ra({1},DataType::INT32),rb({1},DataType::INT32);
@@ -93,6 +183,7 @@ void run_sequence_oracle(){
         EXIT_ERROR_CHECK_EQ(false,session.run(0,{{prompt.id,&p},{reset_pre.id,&r}},failed),"Reset must recover pending sequence");
         session.unload();
         failed_decode(cfg);
+        cache_pack_oracle(cfg);
         std::cout<<"[sequence-223] profile="<<cfg.name<<" passed resident_steps=10 resets=2 capacity_rejects=2"<<std::endl;
     }
     std::cout<<"[sequence-223] passed numerical_checks="<<checks<<std::endl;

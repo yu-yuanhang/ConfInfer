@@ -144,13 +144,13 @@ void run_conv_nhwc_chain_oracle() {
                         "NHWC Conv chain output mismatch");
 }
 
-void run_parallel_nhwc_chain_numeric_oracle() {
-    Conv2d conv1(3, 8, { 3, 3 }, { 1, 1 }, { 1, 1 }, { 1, 1 }, 1, true);
-    Conv2d conv2(8, 10, { 3, 3 }, { 1, 1 }, { 1, 1 }, { 1, 1 }, 1, true);
-    Value_t graph_input({ 1, 3, 6, 6 });
+static void check_parallel_chain(UINT channels, UINT width) {
+    Conv2d conv1(3, channels, { 3, 3 }, { 1, 1 }, { 1, 1 }, { 1, 1 }, 1, true);
+    Conv2d conv2(channels, 10, { 3, 3 }, { 1, 1 }, { 1, 1 }, { 1, 1 }, 1, true);
+    Value_t graph_input({ 1, 3, 6, width });
     Layer& layer1 = conv1(graph_input);
     Layer& layer2 = conv2(layer1.output());
-    Value_t runtime_input({ 1, 3, 6, 6 });
+    Value_t runtime_input({ 1, 3, 6, width });
 
     layer1.setExecDomain(ExecutionDomain::ED_CPU_TEE);
     layer2.setExecDomain(ExecutionDomain::ED_CPU_TEE);
@@ -181,6 +181,8 @@ void run_parallel_nhwc_chain_numeric_oracle() {
     float dynamic_diff = 0.0f;
     float parallel_diff = 0.0f;
     for (size_t i = 0; i < reference.size(); ++i) {
+        EXIT_ERROR_CHECK_EQ(false, std::isfinite(reference[i]) && std::isfinite(dynamic_data[i]) &&
+                            std::isfinite(parallel[i]), "NHWC chain non-finite output");
         dynamic_diff = std::max(
             dynamic_diff, std::fabs(reference[i] - dynamic_data[i]));
         parallel_diff = std::max(
@@ -188,6 +190,7 @@ void run_parallel_nhwc_chain_numeric_oracle() {
     }
     std::cout << "[parallel-numeric] case=nhwc_chain dynamic_diff="
               << dynamic_diff << " parallel_diff=" << parallel_diff
+              << " channels=" << channels << " width=" << width
               << std::endl;
     EXIT_ERROR_CHECK_EQ(true, dynamic_diff > 1.0e-4f,
                         "NHWC chain dynamic output mismatch");
@@ -195,5 +198,9 @@ void run_parallel_nhwc_chain_numeric_oracle() {
                         "NHWC chain parallel output mismatch");
 }
 
+void run_parallel_nhwc_chain_numeric_oracle() {
+    check_parallel_chain(8, 6);
+    check_parallel_chain(19, 7);
+}
 
 } // namespace confinfer_demo

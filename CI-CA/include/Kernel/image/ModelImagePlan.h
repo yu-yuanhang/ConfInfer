@@ -33,6 +33,7 @@ struct ModelImageUnitPlan {
     uint32_t layer_count = 0;
     uint32_t kernel_config_id = 0;
     uint32_t fallback_kernel_id = CONFINFER_MODEL_IMAGE_KERNEL_REFERENCE;
+    uint32_t cache_source_plus_one = 0;
 };
 
 /*
@@ -56,6 +57,7 @@ struct ModelImageMemoryRegionPlan {
 struct ModelImageValueAliasPlan {
     confinfer_value_id_t value_id = 0;
     confinfer_value_id_t source_value_id = 0;
+    uint32_t byte_offset = 0;
 };
 
 struct ModelImagePartitionPlan {
@@ -67,6 +69,7 @@ struct ModelImagePartitionPlan {
      */
     std::vector<confinfer_value_id_t> elided_value_ids;
     std::vector<ModelImageValueAliasPlan> value_aliases;
+    std::vector<confinfer_value_id_t> goi_rhs_ids;
     /* Internal values in a complete packed Conv -> optional BatchNorm/ReLU ->
      * packed Conv/Pool chain. Their logical dimensions remain NCHW while the
      * runtime bytes stay NHWC across the complete chain. */

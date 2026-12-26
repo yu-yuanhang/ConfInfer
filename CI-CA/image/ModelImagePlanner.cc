@@ -1,5 +1,7 @@
 #include <confinfer_csr.h>
+#include <confinfer_concat_param.h>
 #include <confinfer_transpose.h>
+#include <confinfer_slice.h>
 #include <image/ModelImagePlan.h>
 #include <image/ModelImageKernelRequirements.h>
 
@@ -222,6 +224,8 @@ uint32_t kernel_isa_flags(uint32_t kernel_id)
     case CONFINFER_MODEL_IMAGE_KERNEL_MATMUL_FP32_PACKED_NEON_4X8:
     case CONFINFER_MODEL_IMAGE_KERNEL_LAYERNORM_FP32_NEON_U16:
     case CONFINFER_MODEL_IMAGE_KERNEL_GROUPNORM_FP32_NEON_U16:
+    case CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_RSUM:
+    case CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_RMAX:
     case CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_FP32_9P4C:
     case CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_FP32_9P4C:
     case CONFINFER_MODEL_IMAGE_KERNEL_MAXPOOL2D_FP32_RANGE:
@@ -488,6 +492,153 @@ const ModelImageUnitPlan* find_unit_for_layer(const Kernel::core::ExecPartition&
         }
     }
     return nullptr;
+}
+
+static bool internal_value(const Kernel::core::ExecPartition& part,
+                           const Kernel::core::Value_t& value)
+{
+    return std::find(part.internals().begin(), part.internals().end(), &value) !=
+           part.internals().end();
+}
+
+// XNNPACK optimize_common_subgraphs_gemm_rhs_transpose.
+static void plan_rhs_transposes(const Kernel::core::ExecPartition& part,
+                                ModelImagePartitionPlan& plan)
+{
+    for (auto& transform : plan.transforms) {
+        if (transform.kind != CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_MATMUL_RHS) continue;
+        const auto& consumer = plan.units.at(transform.consumer_execution_unit_id);
+        auto* matmul = part.topo()[consumer.layer_begin];
+        const auto& rhs = matmul->input(1);
+        auto* op = dynamic_cast<Kernel::core::Transpose_L*>(rhs.producer);
+        if (!op || rhs.consumers.size() != 1 || rhs.consumers[0] != matmul ||
+            !internal_value(part, rhs) || &matmul->input(0) == &rhs) continue;
+        const auto* producer = find_unit_for_layer(part, plan, op);
+        if (!producer || producer->layer_count != 1U) continue;
+        auto perm = op->permutation();
+        const auto& shape = op->input(0).data.shape;
+        const uint32_t rank = shape.ndim;
+        if (rank < 2U || perm.size() != rank || perm[rank-2] != rank-1 ||
+            shape.dims[rank-1] % 4U) continue;
+        std::swap(perm[rank-2], perm[rank-1]);
+        confinfer_transpose_plan_t effective = {};
+        if (!confinfer_plan_transpose(rank, shape.dims, perm.data(), &effective) ||
+            effective.path == CONFINFER_TRANSPOSE_X32) continue;
+        auto& unit = plan.units[producer->unit_id];
+        const auto id = effective.path == CONFINFER_TRANSPOSE_COPY ?
+            CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_COPY :
+            CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_BLOCKS;
+        unit.kernel_config_id = ensure_kernel_config(plan.kernel_configs, id, 1, 1, 1);
+        transform.flags = CONFINFER_MATMUL_RHS_GOI;
+        plan.goi_rhs_ids.push_back(rhs.id);
+    }
+}
+
+// Allocate each growing contiguous prefix inside its final destination.
+static void plan_concat_prefixes(const Kernel::core::ExecPartition& part,
+                                 ModelImagePartitionPlan& plan, uint32_t slots)
+{
+    using Kernel::core::LayerType;
+    for (auto it = plan.units.rbegin(); it != plan.units.rend(); ++it) {
+        if (plan.kernel_configs[it->kernel_config_id].kernel_id !=
+            CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC) continue;
+        auto* op = dynamic_cast<Kernel::core::Concat_L*>(part.topo()[it->layer_begin]);
+        if (!op || op->inputNum() != 2U) continue;
+        auto& prefix = op->input(0);
+        const auto& suffix = op->input(1);
+        if (!prefix.producer || prefix.producer->type() != LayerType::CONCAT ||
+            !internal_value(part, prefix) || !suffix.producer ||
+            (suffix.producer->type() != LayerType::CONV2D &&
+             suffix.producer->type() != LayerType::MUL)) continue;
+        const auto& shape = op->output(0).data.shape;
+        int32_t axis = op->dim();
+        if (axis < 0) axis += static_cast<int32_t>(shape.ndim);
+        if (axis < 0 || static_cast<uint32_t>(axis) >= shape.ndim ||
+            !std::all_of(shape.dims, shape.dims + axis, [](UINT d) { return d == 1U; }))
+            continue;
+        // Other consumers may read the shorter prefix but cannot extend it.
+        if (!std::all_of(prefix.consumers.begin(), prefix.consumers.end(),
+                         [op](const auto* l) { return l == op || l->type() == LayerType::BATCHNORM2D; }))
+            continue;
+        plan.value_aliases.push_back({prefix.id, op->output(0).id, 0});
+        const bool split = slots > 1 && suffix.data.shape.size > CONFINFER_COPY_X32_TILE;
+        it->kernel_config_id = ensure_kernel_config(plan.kernel_configs,
+            CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_APPEND_X32, 1, 1,
+            split ? CONFINFER_COPY_X32_TILE : 1U);
+    }
+}
+
+// llama.cpp get_k/get_v: prefer a cache view for a private, single-use RHS.
+static void plan_cache_reads(const Kernel::core::ExecPartition& part,
+                             ModelImagePartitionPlan& plan, uint32_t slots,
+                             uint32_t& packed_bytes)
+{
+    using Kernel::core::LayerType;
+    for (auto& transform : plan.transforms) {
+        if (transform.kind != CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_MATMUL_RHS) continue;
+        auto& consumer = plan.units.at(transform.consumer_execution_unit_id);
+        auto* matmul = part.topo()[consumer.layer_begin];
+        const auto* edge = &matmul->input(1);
+        if (edge->consumers.size() != 1 || edge->consumers.front() != matmul ||
+            !internal_value(part, *edge) || &matmul->input(0) == edge) continue;
+        if (transform.flags == CONFINFER_MATMUL_RHS_GOI) {
+            auto* transpose = edge->producer;
+            const auto* view = find_unit_for_layer(part, plan, transpose);
+            if (!view || transpose->type() != LayerType::TRANSPOSE ||
+                plan.kernel_configs[view->kernel_config_id].kernel_id !=
+                    CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW) continue;
+            edge = &transpose->input(0);
+            if (edge->consumers.size() != 1 || edge->consumers.front() != transpose ||
+                !internal_value(part, *edge)) continue;
+        }
+        if (!edge->producer || edge->producer->type() != LayerType::CACHE_ROWS ||
+            edge->data.shape.ndim != 3 || edge->data.shape.dims[0] < slots) continue;
+        const auto state = edge->producer->paramId(Kernel::core::ParamRole::STATE);
+        if (std::any_of(part.topo().begin(), part.topo().end(), [&](const auto* layer) {
+                return layer != edge->producer && layer->type() == LayerType::CACHE_ROWS &&
+                    layer->paramId(Kernel::core::ParamRole::STATE) == state;
+            })) continue;
+        const auto* cache = find_unit_for_layer(part, plan, edge->producer);
+        if (cache && cache->unit_id < consumer.unit_id && cache->layer_count == 1 &&
+            plan.kernel_configs[cache->kernel_config_id].kernel_id ==
+                CONFINFER_MODEL_IMAGE_KERNEL_SEQUENCE_ROWS) {
+            const uint64_t bytes = transform.byte_size +
+                confinfer_matmul_prefix_bytes(edge->data.shape.dims[0]);
+            if (bytes > UINT32_MAX) continue;
+            transform.byte_size = static_cast<uint32_t>(bytes);
+            packed_bytes = std::max(packed_bytes, transform.byte_size);
+            consumer.cache_source_plus_one = cache->unit_id + 1U;
+        }
+    }
+}
+
+static void plan_native_views(const Kernel::core::ExecPartition& part,
+                              ModelImagePartitionPlan& plan)
+{
+    for (auto& unit : plan.units) {
+        const uint32_t kernel = plan.kernel_configs[unit.kernel_config_id].kernel_id;
+        if (kernel != CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW &&
+            kernel != CONFINFER_MODEL_IMAGE_KERNEL_SLICE_COPY &&
+            kernel != CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_COPY) continue;
+        auto* op = part.topo()[unit.layer_begin];
+        uint32_t offset = 0;
+        if (kernel != CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW) {
+            if (!internal_value(part, op->output(0))) continue;
+            if (kernel == CONFINFER_MODEL_IMAGE_KERNEL_SLICE_COPY) {
+                auto* slice = dynamic_cast<Kernel::core::Slice_L*>(op);
+                const auto& shape = op->input(0).data.shape;
+                confinfer_slice_plan_t p = {};
+                if (!slice || !confinfer_plan_slice(shape.ndim, shape.dims,
+                        slice->offsets().data(), slice->sizes().data(), &p) ||
+                    p.task_count != 1U || p.input_offset % CONFINFER_MODEL_IMAGE_ALIGNMENT)
+                    continue;
+                offset = p.input_offset;
+            }
+            unit.kernel_config_id = ensure_kernel_config(plan.kernel_configs,
+                CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW, 1, 1, 1);
+        }
+        plan.value_aliases.push_back({op->output(0).id, op->input(0).id, offset});
+    }
 }
 
 bool unit_uses_packed_conv2d(const ModelImagePartitionPlan& plan,
@@ -1055,9 +1206,16 @@ ModelImagePlan ModelImagePlanner::makePlan(
                         if (d != static_cast<uint32_t>(axis))
                             geometry_valid = input.shape.dims[d] == output_shape.dims[d];
                 }
-                if (geometry_valid) unit_plan.kernel_config_id = ensure_kernel_config(
-                    partition_plan.kernel_configs,
-                    CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC, 1, 1, 1);
+                if (geometry_valid) {
+                    const bool contiguous = std::all_of(output_shape.dims,
+                        output_shape.dims + axis, [](UINT dim) { return dim == 1U; });
+                    const bool split = execution_slot_count > 1U && contiguous &&
+                        output_shape.size > CONFINFER_COPY_X32_TILE;
+                    unit_plan.kernel_config_id = ensure_kernel_config(
+                        partition_plan.kernel_configs,
+                        CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC, 1, 1,
+                        split ? CONFINFER_COPY_X32_TILE : 1U);
+                }
             }
             if (single_core && unit_plan.kernel_config_id == 0U &&
                 (part.topo()[topo_index]->type() == Kernel::core::LayerType::RESHAPE ||
@@ -1072,16 +1230,6 @@ ModelImagePlan ModelImagePlanner::makePlan(
                 unit_plan.kernel_config_id = ensure_kernel_config(
                     partition_plan.kernel_configs,
                     CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW, 1, 1, 1);
-                const confinfer_value_id_t input_value_id =
-                    static_cast<confinfer_value_id_t>(
-                        part.topo()[topo_index]->input(0).id);
-                const confinfer_value_id_t existing_source =
-                    value_alias_source(partition_plan, input_value_id);
-                partition_plan.value_aliases.push_back({
-                    static_cast<confinfer_value_id_t>(
-                        part.topo()[topo_index]->output(0).id),
-                    existing_source ? existing_source : input_value_id,
-                });
             }
             if (single_core && unit_plan.kernel_config_id == 0U &&
                 part.topo()[topo_index]->type() == Kernel::core::LayerType::BIASADD &&
@@ -1210,12 +1358,24 @@ ModelImagePlan ModelImagePlanner::makePlan(
                     pool->outputSize().size() >= 1U && pool->outputSize().size() <= 2U &&
                     output_shape.dims[2] && output_shape.dims[3] &&
                     input_shape.dims[2] % output_shape.dims[2] == 0U &&
-                    input_shape.dims[3] % output_shape.dims[3] == 0U &&
+                    input_shape.dims[3] % output_shape.dims[3] == 0U;
+                const uint64_t area = geometry_valid ?
                     static_cast<uint64_t>(input_shape.dims[2] / output_shape.dims[2]) *
-                        (input_shape.dims[3] / output_shape.dims[3]) > 1U &&
-                    static_cast<uint64_t>(input_shape.dims[2] / output_shape.dims[2]) *
-                        (input_shape.dims[3] / output_shape.dims[3]) <= 9U;
-                if (geometry_valid) {
+                        (input_shape.dims[3] / output_shape.dims[3]) : 0U;
+                if (area > 9U) {
+                    uint32_t tile = execution_slot_count == 1U ? output_shape.size :
+                                                               output_shape.dims[3];
+                    if (!max_pool && execution_slot_count > 1U &&
+                        output_shape.size == output_shape.dims[1]) {
+                        // XNNPACK global-average-pooling-ncw, bdfdb7ae: 8 channel tiles per slot.
+                        tile = divide_round_up(output_shape.dims[1], 8U * execution_slot_count);
+                    }
+                    unit_plan.kernel_config_id = ensure_kernel_config(
+                        partition_plan.kernel_configs,
+                        max_pool ? CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_RMAX :
+                                   CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_RSUM,
+                        1, 16, tile);
+                } else if (area > 1U) {
                     unit_plan.kernel_config_id = ensure_kernel_config(
                         partition_plan.kernel_configs,
                         max_pool ? CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_FP32_9P4C :
@@ -1270,6 +1430,11 @@ ModelImagePlan ModelImagePlanner::makePlan(
             partition_plan.units.push_back(unit_plan);
             topo_index += unit_plan.layer_count;
         }
+
+        plan_rhs_transposes(part, partition_plan);
+        plan_concat_prefixes(part, partition_plan, execution_slot_count);
+        plan_native_views(part, partition_plan);
+        plan_cache_reads(part, partition_plan, execution_slot_count, matmul_packed_rhs_size);
 
         for (Kernel::core::Layer* layer : part.topo()) {
             if (layer && layer->type() == Kernel::core::LayerType::CONV2D &&

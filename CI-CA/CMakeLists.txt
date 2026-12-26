@@ -3,17 +3,17 @@ cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
 # 因为是交叉编译 这里没有办法直接通过系统环境来决定是否配置 arrch64 版本
 # 这里只能用 build_aarch 文件名作为约定
 get_filename_component(CONFINFER_BUILD_DIR_NAME "${CMAKE_BINARY_DIR}" NAME)
-get_filename_component(CONFINFER_REPO_ROOT
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
 set(CONFINFER_DEFAULT_BUILDROOT_AARCH64 OFF)
-# Recognize variant build directories (for example build_aarch_0/1).
-if(CONFINFER_BUILD_DIR_NAME MATCHES "^build_(arrch|aarch|aarch64)(_[0-9]+)?$")
+# Recognize optional platform and variant suffixes, e.g. build_aarch_hikey_0.
+if(CONFINFER_BUILD_DIR_NAME MATCHES "^build_(arrch|aarch|aarch64)(_[A-Za-z][A-Za-z0-9]*)?(_[0-9]+)?$")
     set(CONFINFER_DEFAULT_BUILDROOT_AARCH64 ON)
 endif()
 
 option(CONFINFER_USE_BUILDROOT_AARCH64
     "Configure Buildroot aarch64 cross-compilation defaults"
     ${CONFINFER_DEFAULT_BUILDROOT_AARCH64})
+
+include(cmake/ProjectRoot.cmake)
 
 if(CONFINFER_USE_BUILDROOT_AARCH64)
     # 经典三件套 HOST_DIR / SYSROOT / BIN_DIR
@@ -65,6 +65,11 @@ set(CMAKE_CXX_STANDARD 20)
 # cmake -DLOGCPP_EXT=0 -DRELEASE=0 -DENABLE_TEE_BRIDGE=1 -DTRUSTSPAN=1 ..
 # cmake -DLOGCPP_EXT=0 -DRELEASE=0 -DENABLE_TEE_BRIDGE=1 -DTRUSTSPAN=0 ..
 
+# 显式开启交叉编译
+# -DCONFINFER_USE_BUILDROOT_AARCH64=ON 
+
+
+
 if(NOT DEFINED LOGCPP_EXT)
     set(LOGCPP_EXT 0 CACHE STRING "value of LOGCPP_EXT")
 endif()
@@ -77,6 +82,7 @@ endif()
 if(NOT DEFINED TRUSTSPAN)
     set(TRUSTSPAN 0 CACHE STRING "value of TRUSTSPAN")
 endif()
+
 ###########################################################################
 message(STATUS "CMake source directory is: ${CMAKE_CURRENT_SOURCE_DIR}")
 message(STATUS "ConfInfer repo root is: ${CONFINFER_REPO_ROOT}")
@@ -109,7 +115,7 @@ endif()
 if(NOT DEFINED CONFINFER_DEPLOY_LIB_DIR)
     if(CONFINFER_IS_AARCH64_CROSS_BUILD)
         set(CONFINFER_DEPLOY_LIB_DIR
-            "${CMAKE_CURRENT_SOURCE_DIR}/../../../out-br/target/usr/lib64"
+            "${CONFINFER_REPO_ROOT}/out-br/target/usr/lib64"
             CACHE PATH "Optional deploy directory for the generated libConfInfer.so")
     else()
         set(CONFINFER_DEPLOY_LIB_DIR
@@ -143,7 +149,7 @@ if(ENABLE_TEE_BRIDGE EQUAL 1)
         "${CONFINFER_CI_TA_DIR}/scripts/sync_to_optee_examples.sh")
 
     # CI-TA remains the source of truth. optee_examples is only the build and
-    # Buildroot installation mirror consumed by the FVP image build.
+    # Buildroot installation mirror consumed by the selected project.
     add_custom_target(confinfer_tee_bridge_prepare
         COMMAND ${CMAKE_COMMAND} -E env
             "CONFINFER_CI_TA_REPO_ROOT=${CONFINFER_REPO_ROOT}"
@@ -160,7 +166,7 @@ if(ENABLE_TEE_BRIDGE EQUAL 1)
         # TrustSpan owns its Linux and OP-TEE integration files. Resync them
         # before CI-TA is mirrored so one CA build prepares the complete stack.
         add_custom_target(confinfer_trustspan_prepare
-            COMMAND bash "${CONFINFER_TRUSTSPAN_RESYNC_SCRIPT}"
+            COMMAND bash "${CONFINFER_TRUSTSPAN_RESYNC_SCRIPT}" "${CONFINFER_REPO_ROOT}"
             WORKING_DIRECTORY "${CONFINFER_TRUSTSPAN_DIR}"
             COMMENT "Resyncing TrustSpan Linux and OP-TEE integration")
         add_dependencies(confinfer_tee_bridge_prepare

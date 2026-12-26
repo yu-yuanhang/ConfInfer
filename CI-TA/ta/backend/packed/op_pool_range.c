@@ -1,8 +1,45 @@
 #include <float.h>
 #include <arm_neon.h>
+#include "reduce_neon.h"
 #include <tee_internal_api.h>
 
 #include <backend/confinfer_ta_backend_common.h>
+
+/* XNNPACK contiguous reduce over KH and KW in [NC, OH, KH, OW, KW]. */
+TEE_Result ta_execute_adaptive_pool_reduce(ta_layer_exec_ctx_t *ctx,
+                                           uint32_t begin, uint32_t count)
+{
+    if (ta_backend_require_layer_io(ctx, 1, 1) != TEE_SUCCESS)
+        return TEE_ERROR_BAD_PARAMETERS;
+    const ta_value_t *x = ta_backend_input(ctx, 0);
+    ta_value_t *y = ta_backend_output(ctx, 0);
+    if (!x || !y || !x->data.ptr || !y->data.ptr || !count ||
+        begin >= y->data.shape.elem_count || count > y->data.shape.elem_count - begin)
+        return TEE_ERROR_BAD_PARAMETERS;
+
+    const bool mean = ctx->layer->layer_type == CONFINFER_LAYER_ADAPTIVEAVGPOOL2D;
+    const uint32_t ih = x->data.shape.dims[2], iw = x->data.shape.dims[3];
+    const uint32_t oh = y->data.shape.dims[2], ow = y->data.shape.dims[3];
+    const uint32_t kh = ih / oh, kw = iw / ow;
+    const uint32_t rows = ow == 1U ? 1U : kh;
+    const uint32_t width = ow == 1U ? kh * kw : kw;
+    const float scale = 1.0f / (float)(kh * kw);
+    const float *src = x->data.ptr;
+    float *dst = y->data.ptr;
+    for (uint32_t i = begin; i < begin + count; ++i) {
+        const float *window = src + (i / ow) * kh * iw + (i % ow) * kw;
+        float value = mean ? 0.0f : -FLT_MAX;
+        for (uint32_t row = 0; row < rows; ++row) {
+            const float *line = window + row * iw;
+            if (mean)
+                value += ta_reduce_sum_u16(line, width, 0.0f, 0) * scale;
+            else
+                value = ta_reduce_max_u16(line, width, value);
+        }
+        dst[i] = value;
+    }
+    return TEE_SUCCESS;
+}
 
 static TEE_Result execute_pool_range(ta_layer_exec_ctx_t *ctx,
                                      uint32_t begin, uint32_t count,

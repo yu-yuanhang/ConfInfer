@@ -1,5 +1,6 @@
 #include <bridges/ParallelWorkerPool.h>
 
+#include <sched.h>
 #include <chrono>
 #include <condition_variable>
 #include <iostream>
@@ -8,15 +9,40 @@
 
 namespace Kernel::bridges {
 
+namespace {
+thread_local int controller_cpu = -1;
+
+bool pinCurrentThread(int cpu)
+{
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return false;
+    CPU_SET(cpu, &mask);
+    if (sched_setaffinity(0, sizeof(mask), &mask) != 0 ||
+        sched_getcpu() != cpu) {
+        std::cerr << "[confinfer][parallel] cannot pin CPU " << cpu << std::endl;
+        return false;
+    }
+    return true;
+}
+} // namespace
+
+bool ParallelWorkerPool::pinController(int cpu)
+{
+    if (!pinCurrentThread(cpu)) return false;
+    controller_cpu = cpu;
+    return true;
+}
+
 class ParallelWorkerPool::Slot {
 public:
     Slot() = default;
     ~Slot() { stop(); }
 
-    bool start()
+    bool start(int cpu)
     {
         std::unique_lock lock(_mutex);
-        _thread = std::thread(&Slot::threadMain, this);
+        _thread = std::thread(&Slot::threadMain, this, cpu);
         _completion_cv.wait(lock, [this] { return _command_done; });
         return _started;
     }
@@ -108,11 +134,11 @@ private:
         return _command_ok;
     }
 
-    void threadMain()
+    void threadMain(int cpu)
     {
         uint32_t origin = 0;
         uint32_t max_workers = 0;
-        const bool session_opened =
+        const bool session_opened = (cpu < 0 || pinCurrentThread(cpu)) &&
             confinfer_teec_open(&_client, &origin) == TEEC_SUCCESS;
         const bool opened = session_opened &&
             confinfer_teec_parallel_capability(&_client, &max_workers, &origin) ==
@@ -161,10 +187,13 @@ private:
                               << " status=" << std::dec << response.status << std::endl;
                 }
             } else if (command == Command::RUN_INVOCATION) {
+                _completion.cpu_before = sched_getcpu();
                 const auto begin = std::chrono::steady_clock::now();
-                _completion.result = confinfer_teec_parallel_worker(
-                    &_client, &request, &_completion.response, &origin);
+                _completion.result = confinfer_teec_parallel_worker_profiled(
+                    &_client, &request, &_completion.response,
+                    &_completion.waits, &origin);
                 const auto end = std::chrono::steady_clock::now();
+                _completion.cpu_after = sched_getcpu();
                 _completion.err_origin = origin;
                 _completion.invoke_ns = std::chrono::duration_cast<
                     std::chrono::nanoseconds>(end - begin).count();
@@ -219,7 +248,7 @@ bool ParallelWorkerPool::start(uint32_t worker_count)
     _worker_count = worker_count;
     for (uint32_t i = 1; i < worker_count; ++i) {
         auto slot = std::make_unique<Slot>();
-        if (!slot->start()) {
+        if (!slot->start(controller_cpu < 0 ? -1 : controller_cpu + static_cast<int>(i))) {
             stop();
             return false;
         }

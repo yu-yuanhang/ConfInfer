@@ -42,7 +42,7 @@ TEE_Result ta_execute_causal_mask(ta_layer_exec_ctx_t *ctx, uint32_t begin, uint
         const float *src=(const float*)x->ptr+(size_t)row*capacity;
         float *dst=(float*)y->ptr+(size_t)row*capacity;
         memcpy(dst,src,(size_t)keep*sizeof(float));
-        ta_mask_fill_negative_infinity(dst+keep,capacity-keep);
+        ta_fill_fp32_neon(dst+keep,capacity-keep,-__builtin_inff());
     }
     return TEE_SUCCESS;
 }

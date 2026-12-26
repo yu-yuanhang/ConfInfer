@@ -1,3 +1,7 @@
+#ifdef CONFINFER_HIKEY960
+#include <bridges/ParallelWorkerPool.h>
+#include <cstdlib>
+#endif
 #include <iostream>
 #include <cstring>
 #include "tests/test_support.h"
@@ -7,6 +11,13 @@ namespace confinfer_demo { void run_trustspan_gate_validation(); }
 int main(int argc, char **argv)
 {
     using namespace confinfer_demo;
+#ifdef CONFINFER_HIKEY960
+    // 仅本次进程生效，预热和正式计时都沿用同一组大核。
+    const char *pin = std::getenv("CONFINFER_PIN_BIG");
+    if (pin && std::strcmp(pin, "1") == 0 &&
+        !Kernel::bridges::ParallelWorkerPool::pinController(4))
+        return 1;
+#endif
     struct Test {
         const char *number;
         const char *description;

@@ -2,22 +2,6 @@
 
 #include <backend/confinfer_ta_backend_common.h>
 
-static ta_value_t *find_partition_value(const ta_partition_t *part,
-                                        confinfer_value_id_t value_id)
-{
-    uint32_t i = 0;
-
-    if (!part || value_id == 0) {
-        return NULL;
-    }
-    for (i = 0; i < part->value_count; ++i) {
-        if (part->values[i].value_id == value_id) {
-            return &part->values[i];
-        }
-    }
-    return NULL;
-}
-
 TEE_Result ta_backend_require_layer_io(const ta_layer_exec_ctx_t *ctx,
                                        uint32_t input_count,
                                        uint32_t output_count)
@@ -36,20 +20,20 @@ ta_value_t *ta_backend_input(const ta_layer_exec_ctx_t *ctx, uint32_t index)
 {
     if (!ctx || !ctx->partition || !ctx->layer ||
         index >= ctx->layer->input_value_count ||
-        !ctx->layer->input_refs) {
+        !ctx->layer->inputs) {
         return NULL;
     }
-    return find_partition_value(ctx->partition, ctx->layer->input_refs[index].value_id);
+    return ctx->layer->inputs[index];
 }
 
 ta_value_t *ta_backend_output(const ta_layer_exec_ctx_t *ctx, uint32_t index)
 {
     if (!ctx || !ctx->partition || !ctx->layer ||
         index >= ctx->layer->output_value_count ||
-        !ctx->layer->output_refs) {
+        !ctx->layer->outputs) {
         return NULL;
     }
-    return find_partition_value(ctx->partition, ctx->layer->output_refs[index].value_id);
+    return ctx->layer->outputs[index];
 }
 
 ta_param_t *ta_backend_param_by_role(const ta_layer_exec_ctx_t *ctx, uint32_t role)

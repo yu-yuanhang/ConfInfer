@@ -1,8 +1,8 @@
-WORK_ROOT := $(abspath $(CURDIR)/../../../../..)
-$(info WORK_ROOT = $(WORK_ROOT))
-# REPO_ROOT := $(WORK_ROOT)/optee_qemuv8/optee_doc-3.22.0
-#  REPO_ROOT := $(WORK_ROOT)/hikey960/optee_doc-3.22.0
-REPO_ROOT := $(WORK_ROOT)/FVP/FVP-3.22.0
+ROOT_RESOLVER := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))../../../CI-TA/scripts/project_root.sh
+REPO_ROOT := $(shell bash "$(ROOT_RESOLVER)" "$(PROJECT_ROOT)" "$(CURDIR)")
+ifeq ($(strip $(REPO_ROOT)),)
+$(error Set PROJECT_ROOT to the project containing build/Makefile)
+endif
 CI_CA_DIR := $(REPO_ROOT)/CI/ConfInfer/CI-CA
 CI_TA_DIR := $(REPO_ROOT)/CI/ConfInfer/CI-TA
 HOST_DIR := $(REPO_ROOT)/out-br/host
@@ -29,6 +29,9 @@ DEPLOY_BINARY := $(TARGET_APP_DIR)/$(notdir $(BINARY))
 CONFINFER_LIB := $(TARGET_LIB_DIR)/libConfInfer.so
 
 CPPFLAGS += --sysroot=$(SYSROOT)
+ifeq ($(notdir $(realpath $(REPO_ROOT)/build/Makefile)),hikey960.mk)
+CPPFLAGS += -DCONFINFER_HIKEY960
+endif
 CPPFLAGS += -I$(CI_CA_DIR)/include
 CPPFLAGS += -I$(CI_CA_DIR)/include/Kernel
 CPPFLAGS += -I$(CI_CA_DIR)/include/Kernel/core/ops
@@ -54,7 +57,7 @@ ifeq ($(SYNC_CI_TA),1)
 	@if [ -e "$(SYNC_TARGET_DIR)" ] && [ ! -w "$(SYNC_TARGET_DIR)" ]; then \
 		echo "Skip CI-TA sync: $(SYNC_TARGET_DIR) is not writable in current environment."; \
 	else \
-		bash $(CI_TA_DIR)/scripts/sync_to_optee_examples.sh; \
+		CONFINFER_CI_TA_REPO_ROOT="$(REPO_ROOT)" bash "$(CI_TA_DIR)/scripts/sync_to_optee_examples.sh"; \
 	fi
 else
 	@echo "Skip CI-TA sync: SYNC_CI_TA=$(SYNC_CI_TA)"

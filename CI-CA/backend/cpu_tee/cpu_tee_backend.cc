@@ -13,6 +13,7 @@ namespace backend {
 
 namespace {
 
+#if ENABLE_TEE_BRIDGE
 uint32_t total_value_bytes(const std::vector<Value_t *>& values)
 {
     uint32_t total = 0;
@@ -20,27 +21,12 @@ uint32_t total_value_bytes(const std::vector<Value_t *>& values)
     for (Value_t *value : values) {
         EXIT_ERROR_CHECK_EQ(nullptr, value, "Value_t is nullptr");
         EXIT_ERROR_CHECK_EQ(nullptr, value->data.ptr, "Value_t data.ptr is nullptr");
-        total += value->data.shape.size * value->data.getTypeSize();
+        const uint64_t bytes = static_cast<uint64_t>(value->data.shape.size) *
+                               value->data.getTypeSize();
+        EXIT_ERROR_CHECK_EQ(true, bytes > UINT32_MAX - total, "TEE IO size exceeds protocol limit");
+        total += static_cast<uint32_t>(bytes);
     }
     return total;
-}
-
-std::vector<uint8_t> pack_values(const std::vector<Value_t *>& values)
-{
-    std::vector<uint8_t> blob(total_value_bytes(values), 0);
-    uint8_t *cursor = blob.data();
-
-    for (Value_t *value : values) {
-        const size_t byte_size = value->data.shape.size * value->data.getTypeSize();
-
-        EXIT_ERROR_CHECK_EQ(nullptr, value, "Value_t is nullptr");
-        EXIT_ERROR_CHECK_EQ(nullptr, value->data.ptr, "Value_t data.ptr is nullptr");
-        if (byte_size > 0) {
-            std::memcpy(cursor, value->data.ptr, byte_size);
-            cursor += byte_size;
-        }
-    }
-    return blob;
 }
 
 void unpack_values(const std::vector<Value_t *>& values, const std::vector<uint8_t>& blob)
@@ -49,10 +35,9 @@ void unpack_values(const std::vector<Value_t *>& values, const std::vector<uint8
     size_t remain = blob.size();
 
     for (Value_t *value : values) {
-        const size_t byte_size = value->data.shape.size * value->data.getTypeSize();
-
         EXIT_ERROR_CHECK_EQ(nullptr, value, "Value_t is nullptr");
         EXIT_ERROR_CHECK_EQ(nullptr, value->data.ptr, "Value_t data.ptr is nullptr");
+        const size_t byte_size = static_cast<size_t>(value->data.shape.size) * value->data.getTypeSize();
         EXIT_ERROR_CHECK_EQ(true, byte_size > remain, "TEE output blob size is too small");
         if (byte_size > 0) {
             std::memcpy(value->data.ptr, cursor, byte_size);
@@ -64,16 +49,26 @@ void unpack_values(const std::vector<Value_t *>& values, const std::vector<uint8
     EXIT_ERROR_CHECK_NE(0u, static_cast<UINT>(remain), "TEE output blob has trailing bytes");
 }
 
-#if ENABLE_TEE_BRIDGE
 Kernel::bridges::ExecIOBlob make_exec_blob(const ExecPartition& part,
-                                           const std::vector<uint8_t>& input_blob,
+                                           std::vector<uint8_t>& input_blob,
                                            std::vector<uint8_t>& output_blob)
 {
-    Kernel::bridges::ExecIOBlob io_blob;
-
-    io_blob.input_data = input_blob.empty() ? nullptr : input_blob.data();
-    io_blob.input_bytes = static_cast<uint32_t>(input_blob.size());
-    io_blob.input_count = static_cast<uint32_t>(part.inputs().size());
+    Kernel::bridges::ExecIOBlob io_blob{};
+    const auto& inputs = part.inputs();
+    io_blob.input_count = static_cast<uint32_t>(inputs.size());
+    io_blob.input_bytes = total_value_bytes(inputs);
+    if (io_blob.input_bytes && inputs.size() == 1) {
+        io_blob.input_data = static_cast<const uint8_t *>(inputs.front()->data.ptr);
+    } else if (io_blob.input_bytes) {
+        input_blob.reserve(io_blob.input_bytes);
+        for (const auto *value : inputs) {
+            const auto *data = static_cast<const uint8_t *>(value->data.ptr);
+            const size_t bytes = value->data.shape.size * value->data.getTypeSize();
+            input_blob.insert(input_blob.end(), data, data + bytes);
+        }
+        io_blob.input_data = input_blob.data();
+    }
+    output_blob.resize(total_value_bytes(part.outputs()));
     io_blob.output_data = output_blob.empty() ? nullptr : output_blob.data();
     io_blob.output_bytes = static_cast<uint32_t>(output_blob.size());
     io_blob.output_count = static_cast<uint32_t>(part.outputs().size());
@@ -214,15 +209,12 @@ void Backend_CPU_TEE::execute(const ExecPartition& part, ExecContext_t* ctx)
 #if ENABLE_TEE_BRIDGE
     std::vector<uint8_t> input_blob;
     std::vector<uint8_t> output_blob;
-    Kernel::bridges::ExecIOBlob io_blob;
 
     if (!isBridgeOpened() || !hasRuntime(ctx ? ctx->modelId : CONFINFER_INVALID_MODEL_ID)) {
         prepare(part, ctx);
     }
     EXIT_ERROR_CHECK_EQ(nullptr, _bridge, "Backend_CPU_TEE bridge is nullptr");
-    input_blob = pack_values(part.inputs());
-    output_blob.resize(total_value_bytes(part.outputs()), 0);
-    io_blob = make_exec_blob(part, input_blob, output_blob);
+    const auto io_blob = make_exec_blob(part, input_blob, output_blob);
     const confinfer_partition_id_t partition_id =
         static_cast<confinfer_partition_id_t>(part.id());
     const bool executed =

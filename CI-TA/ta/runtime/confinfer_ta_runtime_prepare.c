@@ -388,19 +388,13 @@ TEE_Result ta_runtime_prepare_parameter_views(ta_model_t *model)
             if (part->transforms[t].consumer_execution_unit_id == unit->unit_id &&
                 part->transforms[t].phase == CONFINFER_MODEL_IMAGE_TRANSFORM_PREPARE)
                 return TEE_ERROR_BAD_PARAMETERS;
-        if (!part->packed_parameter_bindings) {
-            part->packed_parameter_bindings = TEE_Malloc(
-                (size_t)part->execution_unit_count * sizeof(*part->packed_parameter_bindings),
-                TEE_MALLOC_FILL_ZERO);
-            if (!part->packed_parameter_bindings) return TEE_ERROR_OUT_OF_MEMORY;
-        }
-        ta_packed_parameter_binding_t *dst = &part->packed_parameter_bindings[binding->unit_id];
+        ta_unit_binding_t *dst = &part->unit_bindings[binding->unit_id];
         if (dst->data) return TEE_ERROR_BAD_PARAMETERS;
         dst->data = (const float *)(parameters + view->data_offset);
         dst->byte_size = view->byte_size;
     }
     if (model->worker_view) return TEE_SUCCESS;
-#if CONFINFER_TA_ENABLE_TIMING
+#if CONFINFER_TA_LOG && CONFINFER_TA_ENABLE_TIMING
     confinfer_ta_timer_t view_timer;
     confinfer_ta_timer_start(&view_timer);
 #endif
@@ -421,7 +415,7 @@ TEE_Result ta_runtime_prepare_parameter_views(ta_model_t *model)
         TEE_Free(scratch);
         if (res != TEE_SUCCESS) return res;
     }
-#if CONFINFER_TA_ENABLE_TIMING
+#if CONFINFER_TA_LOG && CONFINFER_TA_ENABLE_TIMING
     IMSG("[perf][ta] parameter_views=%u transform_elapsed_ms=%llu",
          hdr->parameter_view_count, (unsigned long long)confinfer_ta_timer_elapsed_ms(&view_timer));
 #endif

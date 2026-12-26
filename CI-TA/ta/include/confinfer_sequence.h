@@ -95,6 +95,7 @@ static inline bool sequence_run(uint32_t kind, const confinfer_sequence_tensor_t
                 if(copy)memcpy(dst,src,(size_t)width*4);
                 else for(uint32_t j=0;j<width;++j)dst[j]=src[j];
             }
+            if (!y) continue; /* A private MatMul RHS reads STATE during packing. */
             float *dst=(float*)y->ptr+(size_t)h*cap*width;
             if(copy) {memcpy(dst,cache,(size_t)valid*width*4);memset(dst+(size_t)valid*width,0,(size_t)(cap-valid)*width*4);}
             if(!copy)for(uint32_t j=0;j<cap*width;++j)dst[j]=j<(uint32_t)valid*width?cache[j]:0.0f;

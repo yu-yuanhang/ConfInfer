@@ -6,8 +6,9 @@ TA_CROSS_COMPILE ?= $(CROSS_COMPILE)
 
 .PHONY: all hostlib sync ta
 all:
-	$(MAKE) -C host CROSS_COMPILE="$(HOST_CROSS_COMPILE)" --no-builtin-variables
-	$(MAKE) -C ta CROSS_COMPILE="$(TA_CROSS_COMPILE)" LDFLAGS=""
+	@test -n "$(O)" || (echo 'Set O to an output directory; normal builds use optee_examples through build/Makefile.'; exit 1)
+	$(MAKE) -C host O="$(abspath $(O))/host" CROSS_COMPILE="$(HOST_CROSS_COMPILE)" --no-builtin-variables
+	$(MAKE) -C ta O="$(abspath $(O))/ta" CROSS_COMPILE="$(TA_CROSS_COMPILE)" LDFLAGS=""
 
 hostlib:
 	bash ./scripts/build_hostlib.sh
@@ -16,9 +17,11 @@ sync:
 	bash ./scripts/sync_to_optee_examples.sh
 
 ta:
-	$(MAKE) -C ta CROSS_COMPILE="$(TA_CROSS_COMPILE)" LDFLAGS=""
+	@test -n "$(O)" || (echo 'Set O to an output directory'; exit 1)
+	$(MAKE) -C ta O="$(abspath $(O))/ta" CROSS_COMPILE="$(TA_CROSS_COMPILE)" LDFLAGS=""
 
 .PHONY: clean
 clean:
-	$(MAKE) -C host clean
-	$(MAKE) -C ta clean
+	@test -n "$(O)" || (echo 'Set O to the output directory to clean'; exit 1)
+	$(MAKE) -C host O="$(abspath $(O))/host" clean
+	$(MAKE) -C ta O="$(abspath $(O))/ta" clean

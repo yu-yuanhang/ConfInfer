@@ -7,7 +7,7 @@
 
 #define CONFINFER_MODEL_IMAGE_MAGIC UINT32_C(0x43494d47)
 #define CONFINFER_MODEL_IMAGE_VERSION_MAJOR UINT16_C(1)
-#define CONFINFER_MODEL_IMAGE_VERSION_MINOR UINT16_C(37)
+#define CONFINFER_MODEL_IMAGE_VERSION_MINOR UINT16_C(42)
 #define CONFINFER_PARTITION_IMAGE_MAGIC UINT32_C(0x4350494d)
 #define CONFINFER_MODEL_IMAGE_INVALID_KERNEL_CONFIG_ID UINT32_MAX
 #define CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID UINT32_MAX
@@ -93,6 +93,9 @@ enum confinfer_model_image_kernel_id {
     CONFINFER_MODEL_IMAGE_KERNEL_CAUSAL_MASK_FP32_NEON_U16 = 35,
     CONFINFER_MODEL_IMAGE_KERNEL_SEQUENCE_ROWS = 36,
     CONFINFER_MODEL_IMAGE_KERNEL_ARGMAX_FP32_NEON_U16 = 37,
+    CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_RSUM = 38,
+    CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_RMAX = 39,
+    CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_APPEND_X32 = 40,
 };
 
 /* kernel config 记录可信实现编译时依赖的最小 ISA 集合。 */
@@ -148,6 +151,14 @@ enum confinfer_model_image_layout {
     CONFINFER_MODEL_IMAGE_LAYOUT_INDIRECTION = 4,
 };
 
+#define CONFINFER_MATMUL_RHS_GOI UINT32_C(1)
+
+/* Direct cache packing appends one bounded prefix length per head. */
+static inline uint64_t confinfer_matmul_prefix_bytes(uint32_t heads)
+{
+    return (uint64_t)heads * sizeof(uint32_t);
+}
+
 enum confinfer_model_image_transform_kind {
     CONFINFER_MODEL_IMAGE_TRANSFORM_NONE = 0,
     CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_PARAMETER = 1,
@@ -157,7 +168,7 @@ enum confinfer_model_image_transform_kind {
     CONFINFER_MODEL_IMAGE_TRANSFORM_BUILD_INDIRECTION = 3,
     /* XNNPACK NHWC pooling window address table. */
     CONFINFER_MODEL_IMAGE_TRANSFORM_BUILD_POOL_INDIRECTION = 4,
-    /* XNNPACK packw_gemm_gio equivalent for a runtime MatMul RHS. */
+    /* XNNPACK runtime RHS packing. The GOI flag selects [batch,N,K]. */
     CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_MATMUL_RHS = 5,
     CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_CSR = 6,
 };
@@ -169,11 +180,13 @@ enum confinfer_model_image_transform_phase {
 
 enum confinfer_model_image_compute_type {
     CONFINFER_MODEL_IMAGE_COMPUTE_REFERENCE = 0,
+    /* tile[1] = 0 for whole samples, 32 for flattened x32 block indices. */
     CONFINFER_MODEL_IMAGE_COMPUTE_NCHW_TO_NHWC_1D = 1,
     CONFINFER_MODEL_IMAGE_COMPUTE_INDIRECTION_1D = 2,
     CONFINFER_MODEL_IMAGE_COMPUTE_LINEAR_2D = 3,
     CONFINFER_MODEL_IMAGE_COMPUTE_CONV_4D = 4,
     CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D = 5,
+    /* range[3] = CacheRows unit + 1 for direct head packing, 0 for ordinary RHS. */
     CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_PACK_1D = 6,
     CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_3D = 7,
 };
@@ -476,6 +489,34 @@ enum confinfer_model_image_phase_group {
     CONFINFER_PHASE_POINTWISE_CHAIN = 2,
 };
 
+/* ACL LSTM gate dependencies, executed by the existing XNNPACK range kernels.
+ * A binary edge is eligible only when one owner covers both complete tensors. */
+#define CONFINFER_GATE_CHAIN_MAX 4U
+static inline uint32_t confinfer_pointwise_edge_inputs(uint32_t from, uint32_t to,
+                                                       uint32_t tiles, uint32_t slots)
+{
+    if (tiles == 1U) {
+        if ((from == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 ||
+             from == CONFINFER_MODEL_IMAGE_KERNEL_TANH_FP32_NEONFMA_U16) &&
+            to == CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8)
+            return 2U;
+        if (from == CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8 &&
+            to == CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8)
+            return 2U;
+        if (from == CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8 &&
+            to == CONFINFER_MODEL_IMAGE_KERNEL_TANH_FP32_NEONFMA_U16)
+            return 1U;
+        return 0U;
+    }
+    if (tiles < slots) return 0U;
+    return (from == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON ||
+            from == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 ||
+            from == CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON) &&
+           (to == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON ||
+            to == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 ||
+            to == CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON);
+}
+
 /* REE selects group heads; members have zero kind/span. TEE validates before execution. */
 typedef struct {
     uint32_t compute_id;
@@ -484,6 +525,7 @@ typedef struct {
     uint32_t transform_id;
     uint32_t group_kind;
     uint32_t range[4];
+    /* GEMM/IGEMM tile[1] spans whole MR blocks. The final range clips to M. */
     uint32_t tile[2];
     uint32_t group_span;
 } confinfer_model_image_compute_t;

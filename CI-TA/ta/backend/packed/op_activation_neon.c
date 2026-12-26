@@ -1,4 +1,5 @@
 #include <arm_neon.h>
+#include "reduce_neon.h"
 #include <tee_internal_api.h>
 
 #include <backend/confinfer_ta_backend_common.h>
@@ -97,25 +98,9 @@ TEE_Result ta_execute_softmax_fp32_neonfma_range(
     for (uint32_t row = row_begin; row < row_begin + row_count; ++row) {
         const float *x = src + row * channels;
         float *y = dst + row * channels;
-        float max_value = -__builtin_inff();
+        const float max_value = ta_reduce_max_u16(x, channels, -__builtin_inff());
         uint32_t c = 0;
-        float32x4_t vmax0 = vdupq_n_f32(max_value);
-        float32x4_t vmax1 = vmax0, vmax2 = vmax0, vmax3 = vmax0;
-        for (; c + 16U <= channels; c += 16U) {
-            vmax0 = vmaxq_f32(vmax0, vld1q_f32(x + c));
-            vmax1 = vmaxq_f32(vmax1, vld1q_f32(x + c + 4U));
-            vmax2 = vmaxq_f32(vmax2, vld1q_f32(x + c + 8U));
-            vmax3 = vmaxq_f32(vmax3, vld1q_f32(x + c + 12U));
-        }
-        vmax0 = vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3));
-        for (; c + 4U <= channels; c += 4U)
-            vmax0 = vmaxq_f32(vmax0, vld1q_f32(x + c));
-        max_value = vmaxvq_f32(vmax0);
-        for (; c < channels; ++c)
-            if (x[c] > max_value) max_value = x[c];
-
         float32x4_t vsum = vdupq_n_f32(0.0f);
-        c = 0;
         const float32x4_t vmax = vdupq_n_f32(max_value);
         for (; channels - c >= 16U; c += 16U) {
             const float32x4_t v0 = expminus_lut64_p2(

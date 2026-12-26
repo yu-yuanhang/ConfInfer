@@ -10,7 +10,8 @@ CI_TA_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 . "$CI_TA_DIR/toolchains/buildroot-aarch64-env.sh" >/dev/null
 
 make -C "$CI_TA_DIR/host" \
-    clean lib info \
+    lib info \
+    O="$CONFINFER_CI_TA_REPO_ROOT/.codex_build/ci-ta/host" \
     CROSS_COMPILE="$CONFINFER_CI_TA_CROSS_COMPILE" \
     CC="$CONFINFER_CI_TA_CC" \
     AR="$CONFINFER_CI_TA_AR" \

@@ -6,6 +6,7 @@
 #include <Kernel/generic/perf.h>
 #include <image/ModelImage.h>
 #include <trustinfer.h>
+#include "model_timing.h"
 #include "test_support.h"
 #include "awd_lstm_graph.h"
 namespace confinfer_demo {
@@ -44,9 +45,17 @@ void run_model_006_awd_lstm(){
   {
    PartitionGraph parts;parts.build(graph);image::ModelImageBuilder builder;
    auto image=builder.build(0xc0de0006U,parts.parts(),cfg.p,0,0,cfg.slots);EXIT_ERROR_CHECK_EQ(false,image.valid(),"AWD Image invalid");
-   const auto* h=image.header();UINT units=0,computes=0,packed_linear=0,embedding_rows=0;
+   const auto* h=image.header();UINT units=0,computes=0,packed_linear=0,embedding_rows=0,gate_barriers_saved=0;
    for(UINT p=0;p<h->partition_count;++p){auto* ph=reinterpret_cast<const confinfer_partition_image_header_t*>(image.partitionStatic(image.partitionTable()[p]));units+=ph->execution_unit_count;computes+=ph->compute_count;
     auto* base=reinterpret_cast<const uint8_t*>(ph);
+    auto* compute=reinterpret_cast<const confinfer_model_image_compute_t*>(base+ph->compute_off);
+    for (UINT j=0;j<ph->compute_count;++j) {
+     const auto& head=compute[j];
+     if (head.group_kind==CONFINFER_PHASE_POINTWISE_CHAIN && head.range[0]<=head.tile[0]) {
+      EXIT_ERROR_CHECK_EQ(true,head.group_span<2 || head.group_span>CONFINFER_GATE_CHAIN_MAX,"Invalid gate group");
+      gate_barriers_saved+=head.group_span-1U;
+     }
+    }
     auto* execution=reinterpret_cast<const confinfer_model_image_execution_unit_t*>(base+ph->execution_unit_off);
     auto* configs=reinterpret_cast<const confinfer_model_image_kernel_config_t*>(base+ph->kernel_config_off);
     for(UINT u=0;u<ph->execution_unit_count;++u){const auto kernel=configs[execution[u].kernel_config_id].kernel_id;packed_linear+=kernel==CONFINFER_MODEL_IMAGE_KERNEL_LINEAR_FP32_PACKED_NEON_4X8;embedding_rows+=kernel==CONFINFER_MODEL_IMAGE_KERNEL_EMBEDDING_FP32_ROWS;}
@@ -54,12 +63,13 @@ void run_model_006_awd_lstm(){
    EXIT_ERROR_CHECK_NE(cfg.p==Profile::REFERENCE?0U:100U,packed_linear,"AWD packed Linear path coverage");
    EXIT_ERROR_CHECK_NE(cfg.p==Profile::REFERENCE?0U:1U,embedding_rows,"AWD embedding path coverage");
    EXIT_ERROR_CHECK_NE(cfg.p==Profile::REFERENCE?0U:1U,h->parameter_view_count,"AWD tied decoder packing view");
-   std::cout<<"[model-006] profile="<<cfg.name<<" image_bytes="<<h->total_size<<" static_span_bytes="<<h->static_span_size<<" runtime_span_bytes="<<h->runtime_span_size<<" parameter_bytes="<<h->param_data_size<<" parameters="<<h->param_desc_count<<" views="<<h->parameter_view_count<<" partitions="<<h->partition_count<<" units="<<units<<" computes="<<computes<<" packed_linear="<<packed_linear<<" embedding_rows="<<embedding_rows<<std::endl;
+   EXIT_ERROR_CHECK_NE(cfg.slots>1,gate_barriers_saved>0,"AWD gate chain coverage");
+   std::cout<<"[model-006] profile="<<cfg.name<<" image_bytes="<<h->total_size<<" static_span_bytes="<<h->static_span_size<<" runtime_span_bytes="<<h->runtime_span_size<<" parameter_bytes="<<h->param_data_size<<" parameters="<<h->param_desc_count<<" views="<<h->parameter_view_count<<" partitions="<<h->partition_count<<" units="<<units<<" computes="<<computes<<" packed_linear="<<packed_linear<<" embedding_rows="<<embedding_rows<<" gate_barriers_saved="<<gate_barriers_saved<<std::endl;
   }
   if(capacity)continue;
   Network network(graph);network.prepare();validate_all_tee_plan(network);
   Value_t output,h0,c0,h1,c1,h2,c2;std::vector<Value_t*> outputs{&output,&h0,&c0,&h1,&c1,&h2,&c2};
-  const auto timing=perf::run(std::string("model-006/")+cfg.name,[&](){network.run(inputs,outputs);},perf::PerfConfig(0,1,true));
+  const auto timing=perf::run(std::string("model-006/")+cfg.name,[&](){network.run(inputs,outputs);},model_timing());
   std::cout<<"[model-006] profile="<<cfg.name<<' '<<perf::format_stats(timing)<<std::endl;
   EXIT_ERROR_CHECK_NE(steps*vocab,output.data.shape.size,"AWD all-step logits missing");
   const UINT expected_elements[]={steps*vocab,1150,1150,1150,1150,400,400};

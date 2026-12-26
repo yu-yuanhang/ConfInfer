@@ -28,11 +28,12 @@ typedef struct {
     uint32_t logical_tiles;
 } phase_group_t;
 
-static void relax(uint32_t *spins)
+static void relax(uint32_t *spins, uint32_t *calls)
 {
     __asm__ volatile("yield" ::: "memory");
     if (++*spins == RANGE_SPINS) {
         *spins = 0;
+        ++*calls;
         (void)TEE_Wait(1U);
     }
 }
@@ -70,7 +71,7 @@ static range_control_t *get_control(ta_partition_t *partition)
 }
 
 static bool wait_equal(uint32_t *value, uint32_t expected,
-                       range_control_t *control)
+                       range_control_t *control, uint32_t *calls)
 {
     confinfer_ta_timer_t timer;
     uint32_t spins = 0;
@@ -78,7 +79,7 @@ static bool wait_equal(uint32_t *value, uint32_t expected,
     while (confinfer_ta_timer_elapsed_ms(&timer) < RANGE_TIMEOUT_MS) {
         if (__atomic_load_n(value, __ATOMIC_ACQUIRE) == expected) return true;
         if (__atomic_load_n(&control->failure, __ATOMIC_ACQUIRE)) return false;
-        relax(&spins);
+        relax(&spins, calls);
     }
     return false;
 }
@@ -147,13 +148,6 @@ static bool conv_indirection_group(const ta_partition_t *partition,
     return true;
 }
 
-static bool is_range_local_pointwise_kernel(uint32_t kernel_id)
-{
-    return kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON ||
-        kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 ||
-        kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON;
-}
-
 static bool same_elementwise_geometry(
     const confinfer_model_image_compute_t *first,
     const confinfer_model_image_compute_t *second)
@@ -169,16 +163,10 @@ static bool same_elementwise_geometry(
         first->tile[1] == second->tile[1];
 }
 
-/*
- * Consecutive unary pointwise units with an exact value edge and identical
- * tile geometry can execute producer-to-consumer inside one slot.  A tile
- * reads and writes only its own element interval, so no other slot must
- * publish data before the consumer starts.  Reductions, broadcasting,
- * pooling and NHWC row/channel kernels are excluded by the fixed kernel set.
- */
+/* Exact value edges only. Multi-tile chains stay unary. */
 static bool pointwise_edge(const ta_partition_t *partition,
-                           uint32_t first_phase,
-                           uint32_t second_phase)
+                           uint32_t first_phase, uint32_t second_phase,
+                           uint32_t tiles, uint32_t slots)
 {
     const confinfer_model_image_compute_t *first = NULL;
     const confinfer_model_image_compute_t *second = NULL;
@@ -209,16 +197,15 @@ static bool pointwise_edge(const ta_partition_t *partition,
         first_unit->kernel_config_id].kernel_id;
     second_kernel = partition->kernel_configs[
         second_unit->kernel_config_id].kernel_id;
-    if (!is_range_local_pointwise_kernel(first_kernel) ||
-        !is_range_local_pointwise_kernel(second_kernel))
-        return false;
+    const uint32_t inputs = confinfer_pointwise_edge_inputs(first_kernel, second_kernel, tiles, slots);
     first_layer = &partition->layers[first_unit->layer_begin];
     second_layer = &partition->layers[second_unit->layer_begin];
-    return first_layer->output_value_count == 1U &&
-        second_layer->input_value_count == 1U && first_layer->output_refs &&
-        second_layer->input_refs &&
-        first_layer->output_refs[0].value_id ==
-            second_layer->input_refs[0].value_id;
+    if (!inputs || first_layer->output_value_count != 1U ||
+        second_layer->input_value_count != inputs || !first_layer->outputs ||
+        !first_layer->outputs[0] || !second_layer->inputs) return false;
+    for (uint32_t i = 0; i < inputs; ++i)
+        if (first_layer->outputs[0] == second_layer->inputs[i]) return true;
+    return false;
 }
 
 static bool pointwise_chain_group(const ta_partition_t *partition,
@@ -226,19 +213,16 @@ static bool pointwise_chain_group(const ta_partition_t *partition,
                                   uint32_t worker_count,
                                   phase_group_t *group)
 {
-    uint32_t span = partition->computes[phase].group_span;
-    uint32_t tiles = 0;
-
-    if (!partition || !group || worker_count < 2U ||
-        span < 2U || span > partition->compute_count - phase ||
-        phase + 1U >= partition->compute_count ||
-        !pointwise_edge(partition, phase, phase + 1U))
+    if (!partition || !group || worker_count < 2U || phase >= partition->compute_count)
         return false;
-    tiles = ta_backend_compute_tile_count(&partition->computes[phase]);
-    if (!tiles || tiles < worker_count) return false;
+    const uint32_t span = partition->computes[phase].group_span;
+    const uint32_t tiles = ta_backend_compute_tile_count(&partition->computes[phase]);
+    if (span < 2U || span > partition->compute_count - phase ||
+        !tiles || tiles > UINT32_MAX / span ||
+        (tiles == 1U && span > CONFINFER_GATE_CHAIN_MAX)) return false;
     for (uint32_t i = 1U; i < span; ++i)
-        if (!pointwise_edge(partition, phase + i - 1U, phase + i)) return false;
-    if (span < 2U || tiles > UINT32_MAX / span) return false;
+        if (!pointwise_edge(partition, phase + i - 1U, phase + i, tiles, worker_count))
+            return false;
     group->kind = CONFINFER_PHASE_POINTWISE_CHAIN;
     group->span = span;
     group->owner_tiles = tiles;
@@ -336,7 +320,7 @@ static TEE_Result execute_group_tile(ta_model_t *model,
 
 static TEE_Result execute_ranges(ta_model_t *model, ta_partition_t *partition,
                                  range_control_t *control, uint32_t slot,
-                                 uint32_t *local_tiles)
+                                 uint32_t *local_tiles, uint32_t *calls)
 {
     uint32_t spins = 0;
     *local_tiles = 0;
@@ -390,6 +374,7 @@ static TEE_Result execute_ranges(ta_model_t *model, ta_partition_t *partition,
                         return TEE_ERROR_GENERIC;
                     if (confinfer_ta_timer_elapsed_ms(&barrier_timer) >=
                         RANGE_TIMEOUT_MS) {
+#if CONFINFER_TA_LOG
                         EMSG("parallel barrier timeout phase=%" PRIu32
                              " slot=%" PRIu32 " arrivals=%" PRIu32
                              " progress=%08" PRIx32 "/%08" PRIx32
@@ -405,11 +390,12 @@ static TEE_Result execute_ranges(ta_model_t *model, ta_partition_t *partition,
                                              __ATOMIC_ACQUIRE),
                              __atomic_load_n(&control->slot_phase[3],
                                              __ATOMIC_ACQUIRE));
+#endif
                         __atomic_store_n(&control->failure, TEE_ERROR_BUSY,
                                          __ATOMIC_RELEASE);
                         return TEE_ERROR_BUSY;
                     }
-                    relax(&spins);
+                    relax(&spins, calls);
                 }
             }
             break;
@@ -444,6 +430,9 @@ TEE_Result confinfer_ta_parallel_worker(void *ctx, uint32_t types,
         TEE_PARAM_TYPE_NONE, TEE_PARAM_TYPE_NONE);
     const confinfer_parallel_worker_req_t *req = params[0].memref.buffer;
     confinfer_parallel_worker_rsp_t *rsp = params[1].memref.buffer;
+    confinfer_wait_stats_t waits = { 0 };
+    confinfer_parallel_worker_profile_t *profile = params[1].memref.buffer;
+    const bool collect = params[1].memref.size >= sizeof(*profile);
     ta_model_t *model = NULL;
     ta_partition_t *part = NULL;
     range_control_t *control = NULL;
@@ -475,7 +464,7 @@ TEE_Result confinfer_ta_parallel_worker(void *ctx, uint32_t types,
             CONFINFER_PARALLEL_INVOCATION_INITIALIZING ||
             control->worker_count != req->worker_count) &&
            confinfer_ta_timer_elapsed_ms(&timer) < RANGE_TIMEOUT_MS)
-        relax(&spins);
+        relax(&spins, &waits.entry);
     if (control->state != CONFINFER_PARALLEL_INVOCATION_INITIALIZING) {
         result = TEE_ERROR_BUSY;
         goto out;
@@ -483,17 +472,21 @@ TEE_Result confinfer_ta_parallel_worker(void *ctx, uint32_t types,
     rsp->worker_slot = __atomic_add_fetch(
         &control->entered_workers, 1U, __ATOMIC_ACQ_REL);
     if (!wait_equal(&control->state, CONFINFER_PARALLEL_INVOCATION_ACTIVE,
-                    control)) {
+                    control, &waits.entry)) {
         result = TEE_ERROR_BUSY;
         goto out;
     }
     result = execute_ranges(model, part, control, rsp->worker_slot,
-                            &local_tiles);
+                            &local_tiles, &waits.barrier);
     __atomic_fetch_add(&control->exited_workers, 1U, __ATOMIC_RELEASE);
 out:
     rsp->completed_tiles = local_tiles;
     rsp->invocation_state = control ? control->state :
         CONFINFER_PARALLEL_INVOCATION_FAILED;
+    if (collect) {
+        profile->waits = waits;
+        params[1].memref.size = sizeof(*profile);
+    }
     rsp->status = status_for(result);
     return result;
 }
@@ -506,6 +499,9 @@ TEE_Result confinfer_ta_parallel_execute(void *ctx, uint32_t types,
         TEE_PARAM_TYPE_MEMREF_OUTPUT, TEE_PARAM_TYPE_MEMREF_OUTPUT);
     const confinfer_parallel_execute_req_t *req = params[0].memref.buffer;
     confinfer_parallel_execute_rsp_t *rsp = params[3].memref.buffer;
+    confinfer_wait_stats_t waits = { 0 };
+    confinfer_parallel_execute_profile_t *profile = params[3].memref.buffer;
+    const bool collect = params[3].memref.size >= sizeof(*profile);
     ta_model_t *model = NULL;
     ta_partition_t *part = NULL;
     range_control_t *control = NULL;
@@ -574,7 +570,7 @@ TEE_Result confinfer_ta_parallel_execute(void *ctx, uint32_t types,
                      CONFINFER_PARALLEL_INVOCATION_INITIALIZING,
                      __ATOMIC_RELEASE);
     if (!wait_equal(&control->entered_workers, req->worker_count - 1U,
-                    control)) {
+                    control, &waits.entry)) {
         result = TEE_ERROR_BUSY;
         goto fail;
     }
@@ -585,10 +581,11 @@ TEE_Result confinfer_ta_parallel_execute(void *ctx, uint32_t types,
     if (result != TEE_SUCCESS) goto fail;
     __atomic_store_n(&control->state, CONFINFER_PARALLEL_INVOCATION_ACTIVE,
                      __ATOMIC_RELEASE);
-    result = execute_ranges(model, part, control, 0U, &local_tiles);
+    result = execute_ranges(model, part, control, 0U, &local_tiles,
+                            &waits.barrier);
     if (result != TEE_SUCCESS) goto fail;
     if (!wait_equal(&control->exited_workers, req->worker_count - 1U,
-                    control)) {
+                    control, &waits.exit)) {
         result = TEE_ERROR_BUSY;
         goto fail;
     }
@@ -611,6 +608,10 @@ fail:
 out:
     rsp->invocation_state = control ? control->state :
         CONFINFER_PARALLEL_INVOCATION_FAILED;
+    if (collect) {
+        profile->waits = waits;
+        params[3].memref.size = sizeof(*profile);
+    }
     rsp->status = status_for(result);
     return result;
 }

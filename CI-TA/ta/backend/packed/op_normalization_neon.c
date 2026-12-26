@@ -1,4 +1,5 @@
 #include <arm_neon.h>
+#include "reduce_neon.h"
 #include <tee_internal_api.h>
 
 #include <backend/confinfer_ta_backend_common.h>
@@ -28,7 +29,7 @@ TEE_Result ta_pack_batchnorm2d_fp32_c8(
         (uint64_t)temporary_bytes < (uint64_t)channels * sizeof(float))
         return TEE_ERROR_BAD_PARAMETERS;
     packed_channels = (uint32_t)packed_channels_u64;
-    TEE_MemMove(temporary, weight, channels * sizeof(float));
+    ta_copy_bytes(temporary, weight, channels * sizeof(float));
     for (uint32_t block = 0U; block < packed_channels; block += channel_tile) {
         float *scale = packed + 2U * block;
         float *shift = scale + channel_tile;
@@ -207,65 +208,6 @@ TEE_Result ta_execute_batchnorm2d_fp32_nhwc_neon_2x8_range(
     return TEE_SUCCESS;
 }
 
-/* Reference: XNNPACK LayerNorm graph, f32-rsum neon-u16-acc4 and vsqrdiffc. */
-static inline __attribute__((always_inline)) float32x4_t normalization_load4(
-    const float *src, float32x4_t mean, int squared_difference)
-{
-    float32x4_t value = vld1q_f32(src);
-    if (squared_difference) {
-        value = vsubq_f32(value, mean);
-        value = vmulq_f32(value, value);
-    }
-    return value;
-}
-
-static inline __attribute__((always_inline)) float normalization_reduce_u16(
-    const float *src, uint32_t count, float mean, int squared_difference)
-{
-    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = acc0, acc2 = acc0, acc3 = acc0;
-    const float32x4_t center = vdupq_n_f32(mean);
-    uint32_t i = 0U;
-    for (; count - i >= 16U; i += 16U) {
-        acc0 = vaddq_f32(acc0, normalization_load4(src + i + 0U, center, squared_difference));
-        acc1 = vaddq_f32(acc1, normalization_load4(src + i + 4U, center, squared_difference));
-        acc2 = vaddq_f32(acc2, normalization_load4(src + i + 8U, center, squared_difference));
-        acc3 = vaddq_f32(acc3, normalization_load4(src + i + 12U, center, squared_difference));
-    }
-    if (count - i >= 4U) {
-        acc0 = vaddq_f32(acc0, normalization_load4(src + i, center, squared_difference));
-        i += 4U;
-    }
-    if (count - i >= 4U) {
-        acc1 = vaddq_f32(acc1, normalization_load4(src + i, center, squared_difference));
-        i += 4U;
-    }
-    if (count - i >= 4U) {
-        acc2 = vaddq_f32(acc2, normalization_load4(src + i, center, squared_difference));
-        i += 4U;
-    }
-    const float32x4_t total = vaddq_f32(vaddq_f32(acc0, acc2), vaddq_f32(acc1, acc3));
-    float32x2_t result = vadd_f32(vget_low_f32(total), vget_high_f32(total));
-    if (count - i >= 2U) {
-        float32x2_t value = vld1_f32(src + i);
-        if (squared_difference) {
-            value = vsub_f32(value, vget_low_f32(center));
-            value = vmul_f32(value, value);
-        }
-        result = vadd_f32(result, value);
-        i += 2U;
-    }
-    result = vpadd_f32(result, result);
-    if (i < count) {
-        float value = src[i];
-        if (squared_difference) {
-            value -= mean;
-            value *= value;
-        }
-        result = vadd_f32(result, vdup_n_f32(value));
-    }
-    return vget_lane_f32(result, 0);
-}
-
 TEE_Result ta_execute_layernorm_fp32_neon_u16_range(
     ta_layer_exec_ctx_t *ctx, uint32_t row_begin, uint32_t row_count)
 {
@@ -309,8 +251,8 @@ TEE_Result ta_execute_layernorm_fp32_neon_u16_range(
     for (uint32_t row = row_begin; row < row_begin + row_count; ++row) {
         const float *x = src + (uint64_t)row * features;
         float *y = dst + (uint64_t)row * features;
-        const float mean = normalization_reduce_u16(x, features, 0.0f, 0) / (float)features;
-        const float variance = normalization_reduce_u16(x, features, mean, 1) / (float)features;
+        const float mean = ta_reduce_sum_u16(x, features, 0.0f, 0) / (float)features;
+        const float variance = ta_reduce_sum_u16(x, features, mean, 1) / (float)features;
         const float inv_std = 1.0f / ta_math_sqrt_f32(variance + attr->eps);
         const float32x4_t vmean = vdupq_n_f32(mean);
         const float32x4_t vinv = vdupq_n_f32(inv_std);
@@ -374,8 +316,8 @@ TEE_Result ta_execute_groupnorm_fp32_neon_u16_range(
         const uint32_t group = row % attr->num_groups;
         const float *x = src + (uint64_t)row * features;
         float *y = dst + (uint64_t)row * features;
-        const float mean = normalization_reduce_u16(x, features, 0.0f, 0) / (float)features;
-        const float variance = normalization_reduce_u16(x, features, mean, 1) / (float)features;
+        const float mean = ta_reduce_sum_u16(x, features, 0.0f, 0) / (float)features;
+        const float variance = ta_reduce_sum_u16(x, features, mean, 1) / (float)features;
         const float inv_std = 1.0f / ta_math_sqrt_f32(variance + attr->eps);
         for (uint32_t c = 0U; c < channels_per_group; ++c) {
             const uint32_t channel = group * channels_per_group + c;

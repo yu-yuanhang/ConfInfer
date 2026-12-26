@@ -4,45 +4,7 @@ set -eu
 
 SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
-WORK_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../../../.." && pwd)"
-
-find_repo_root_from() {
-    local start="$1"
-    local dir=""
-
-    dir="$(CDPATH= cd -- "$start" && pwd)"
-    while [ "$dir" != "/" ]; do
-        if [ -d "$dir/out-br/host/bin" ]; then
-            printf '%s\n' "$dir"
-            return 0
-        fi
-        dir="$(dirname "$dir")"
-    done
-    return 1
-}
-
-resolve_repo_root() {
-    local root=""
-    local default_repo_root=""
-
-    default_repo_root="$WORK_ROOT/FVP/FVP-3.22.0"
-    if [ -n "${CONFINFER_CI_TA_REPO_ROOT:-}" ]; then
-        root="$(CDPATH= cd -- "$CONFINFER_CI_TA_REPO_ROOT" && pwd)"
-    elif root="$(find_repo_root_from "$PWD")"; then
-        :
-    elif [ -d "$default_repo_root/out-br/host/bin" ]; then
-        root="$default_repo_root"
-    elif [ -d "$WORK_ROOT/out-br/host/bin" ]; then
-        root="$WORK_ROOT"
-    else
-        echo "Unable to locate Buildroot host toolchain. Set CONFINFER_CI_TA_REPO_ROOT explicitly." >&2
-        exit 1
-    fi
-
-    printf '%s\n' "$root"
-}
-
-REPO_ROOT="$(resolve_repo_root)"
+REPO_ROOT="$(bash "$SCRIPT_DIR/../scripts/project_root.sh" "${CONFINFER_CI_TA_REPO_ROOT:-${PROJECT_ROOT:-}}" "$PWD" "$SCRIPT_DIR")"
 HOST_DIR="$REPO_ROOT/out-br/host"
 SYSROOT="$HOST_DIR/aarch64-buildroot-linux-gnu/sysroot"
 BIN_DIR="$HOST_DIR/bin"

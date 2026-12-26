@@ -7,6 +7,7 @@
 #include <image/ModelImage.h>
 #include <ops.h>
 #include <trustinfer.h>
+#include "model_timing.h"
 #include "test_support.h"
 #include "cora_fixture.h"
 using namespace Kernel;
@@ -55,7 +56,7 @@ void run_model_007_gcn(){
    std::cout<<"[model-007] profile="<<cfg.name<<" image_bytes="<<im.size()<<" parameter_bytes="<<im.header()->param_data_size<<" csr_spmm="<<sparse<<" packed_linear="<<packed<<std::endl;
   }
   Network network(graph);network.prepare();validate_all_tee_plan(network);Value_t output;
-  auto stats=perf::run(std::string("model-007/")+cfg.name,[&]{network.run({&input},{&output});},perf::PerfConfig(0,1,true));
+  auto stats=perf::run(std::string("model-007/")+cfg.name,[&]{network.run({&input},{&output});},model_timing());
   std::cout<<"[model-007] profile="<<cfg.name<<' '<<perf::format_stats(stats)<<std::endl;
   EXIT_ERROR_CHECK_NE(UINT(CORA_NODES*7),output.data.shape.size,"GCN output shape");auto* y=static_cast<const float*>(output.data.ptr);
   double max_abs=0,double_abs=0;

@@ -76,7 +76,7 @@ void check_matmul(UINT batch, UINT m, UINT k, UINT n) {
 void run_matmul_oracle() {
     const UINT shapes[][4]={{1,1,1,1},{2,2,2,2},{1,3,3,3},{2,4,4,4},
         {1,5,5,5},{2,6,6,6},{1,7,7,7},{2,8,8,8},{2,9,9,9},
-        {1,13,17,25},{2,7,33,257},{2,3,65,513}};
+        {1,13,17,25},{2,7,33,257},{2,3,65,513},{2,197,17,25}};
     for(const auto& shape:shapes) check_matmul(shape[0],shape[1],shape[2],shape[3]);
     std::cout<<"[matmul-209] passed"<<std::endl;
 }

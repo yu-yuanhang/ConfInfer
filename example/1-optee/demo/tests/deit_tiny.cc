@@ -11,6 +11,7 @@
 #include <image/ModelImage.h>
 #include <ops.h>
 #include <trustinfer.h>
+#include "model_timing.h"
 #include "test_support.h"
 
 using namespace Kernel;
@@ -177,7 +178,7 @@ void run_model_005_deit_tiny() {
         }
         Value_t output;
         const auto timing=perf::run(std::string("model-005/")+cfg.name,
-            [&](){ network.run({&input,&scale},{&output}); },perf::PerfConfig(0,1,true));
+            [&](){ network.run({&input,&scale},{&output}); },model_timing());
         std::cout<<"[model-005] profile="<<cfg.name<<' '<<perf::format_stats(timing)<<std::endl;
         EXIT_ERROR_CHECK_EQ(nullptr,output.data.ptr,"DeiT missing output");
         EXIT_ERROR_CHECK_NE(2U,output.data.shape.ndim,"DeiT output rank");

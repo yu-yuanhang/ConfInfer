@@ -7,7 +7,10 @@ OBJDUMP ?= $(CROSS_COMPILE)objdump
 READELF ?= $(CROSS_COMPILE)readelf
 RANLIB  ?= $(CROSS_COMPILE)ranlib
 
-OUT_DIR := $(CURDIR)/out
+ifeq ($(strip $(O)),)
+$(error Set O to an output directory, or use scripts/build_hostlib.sh)
+endif
+OUT_DIR := $(abspath $(O))
 LIB_OBJS := $(OUT_DIR)/confinfer_host.o \
 	$(OUT_DIR)/confinfer_host_internal.o
 
@@ -22,7 +25,7 @@ endif
 #Add/link other required libraries here
 LDADD += -lteec
 
-HOSTLIB = libconfinfer_host.a
+HOSTLIB = $(OUT_DIR)/libconfinfer_host.a
 
 .PHONY: all lib clean info
 all: $(HOSTLIB)

@@ -15,12 +15,18 @@ struct ParallelInvocationCompletion {
     TEEC_Result result = TEEC_ERROR_BAD_STATE;
     uint32_t err_origin = 0;
     uint64_t invoke_ns = 0;
+    confinfer_wait_stats_t waits{};
+    int cpu_before = -1;
+    int cpu_after = -1;
 };
 
 class ParallelWorkerPool {
 public:
     ParallelWorkerPool();
     ~ParallelWorkerPool();
+
+    /* 在创建池之前绑定调用线程，后续 Worker 按池内序号使用相邻 CPU。 */
+    static bool pinController(int cpu);
 
     /* worker_count includes controller slot 0. */
     bool start(uint32_t worker_count);

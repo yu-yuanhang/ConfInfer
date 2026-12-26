@@ -1,9 +1,11 @@
 #include <arm_neon.h>
+#include <confinfer_transpose.h>
 #include <stdbool.h>
 #include <stdint.h>
 
 #include <tee_internal_api.h>
 
+#include <backend/confinfer_mask_backend.h>
 #include <backend/confinfer_ta_backend_common.h>
 
 struct confinfer_f32_minmax_params {
@@ -333,9 +335,10 @@ TEE_Result ta_pack_conv2d_fp32_goki_neon_4x8(const float *weights,
                 CONFINFER_CONV_IGEMM_NR * (elements_per_output + 1U);
             uint32_t kernel_index = 0;
 
-            TEE_MemFill(scratch, 0, (size_t)scratch_bytes_required);
-            TEE_MemMove(scratch, source,
-                        (size_t)((uint64_t)channel_count * elements_per_output * sizeof(float)));
+            const size_t used = (size_t)(channel_count * elements_per_output);
+            ta_copy_bytes(scratch, source, used * sizeof(float));
+            if (channel_count < CONFINFER_CONV_IGEMM_NR)
+                ta_fill_fp32_neon(scratch + used, scratch_bytes_required / sizeof(float) - used, 0.0f);
             for (uint32_t lane = 0; lane < CONFINFER_CONV_IGEMM_NR; ++lane) {
                 block[lane] = lane < channel_count && bias ? bias[global_channel + lane] : 0.0f;
             }
@@ -369,12 +372,13 @@ TEE_Result ta_pack_dwconv2d_fp32_9p8c(const float *weights,
         (channels + CONFINFER_CONV_IGEMM_NR - 1U) / CONFINFER_CONV_IGEMM_NR *
         CONFINFER_CONV_IGEMM_NR;
 
-    if (!weights || !packed_weights || !scratch || channels == 0U ||
+    if (!weights || !packed_weights || !scratch || channels == 0U || rounded_channels < channels ||
         (uint64_t)channels * 9U * sizeof(float) > scratch_bytes)
         return TEE_ERROR_BAD_PARAMETERS;
-    TEE_MemMove(scratch, weights, (size_t)channels * 9U * sizeof(float));
-    TEE_MemFill(packed_weights, 0,
-                (size_t)rounded_channels * 10U * sizeof(float));
+    ta_copy_bytes(scratch, weights, (size_t)channels * 9U * sizeof(float));
+    if (channels != rounded_channels)
+        ta_fill_fp32_neon(packed_weights + (size_t)(rounded_channels - CONFINFER_CONV_IGEMM_NR) * 10U,
+                          CONFINFER_CONV_IGEMM_NR * 10U, 0.0f);
     for (uint32_t block = 0; block < rounded_channels;
          block += CONFINFER_CONV_IGEMM_NR) {
         float *packed = packed_weights + (uint64_t)block * 10U;
@@ -432,34 +436,26 @@ TEE_Result ta_transform_conv2d_fp32_nchw_to_nhwc_range(
     uint32_t channels,
     uint32_t height,
     uint32_t width,
-    uint32_t element_begin,
-    uint32_t element_size)
+    uint32_t block,
+    uint32_t side)
 {
-    uint32_t total_elements = 0;
-    uint32_t element_end = 0;
     uint32_t spatial_size = 0;
-    uint32_t batch_index = 0;
-    uint32_t spatial_begin = 0;
-    uint32_t spatial_count = 0;
+    if (!source || !destination || source == destination || !batch || !channels ||
+        !height || !width || !conv_mul_u32(height, width, &spatial_size) ||
+        channels > UINT32_MAX / sizeof(float) / batch / spatial_size ||
+        (side && side != CONFINFER_TRANSPOSE_X32_TILE))
+        return TEE_ERROR_BAD_PARAMETERS;
 
-    if (!source || !destination || source == destination || batch == 0 || channels == 0 ||
-        height == 0 || width == 0 ||
-        !conv_mul_u32(height, width, &spatial_size) ||
-        !conv_mul_u32(batch, channels, &total_elements) ||
-        !conv_mul_u32(total_elements, height, &total_elements) ||
-        !conv_mul_u32(total_elements, width, &total_elements) ||
-        !conv_range_is_inside(element_begin, element_size, total_elements) ||
-        element_begin % channels != 0U || element_size % channels != 0U) {
-        return TEE_ERROR_BAD_PARAMETERS;
-    }
-    element_end = element_begin + element_size;
-    batch_index = element_begin / (spatial_size * channels);
-    spatial_begin = element_begin / channels % spatial_size;
-    spatial_count = element_size / channels;
-    if (batch_index >= batch || spatial_count > spatial_size - spatial_begin ||
-        element_end > (batch_index + 1U) * spatial_size * channels) {
-        return TEE_ERROR_BAD_PARAMETERS;
-    }
+    const uint32_t cb = side ? confinfer_x32_blocks(channels) : 1U;
+    const uint32_t pb = side ? confinfer_x32_blocks(spatial_size) : 1U;
+    const uint32_t batch_index = block / (cb * pb);
+    if (batch_index >= batch) return TEE_ERROR_BAD_PARAMETERS;
+    const uint32_t channel_begin = block % cb * side;
+    const uint32_t spatial_begin = block / cb % pb * side;
+    const uint32_t channel_end = side && channels - channel_begin > side ?
+        channel_begin + side : channels;
+    const uint32_t spatial_count = side && spatial_size - spatial_begin > side ?
+        side : spatial_size - spatial_begin;
 
     /* XNNPACK x32 transposec on AArch64 uses a 4x4 NEON tile. NCHW->NHWC is
      * the transpose of a C x HW matrix for each batch; tails retain the same
@@ -469,9 +465,9 @@ TEE_Result ta_transform_conv2d_fp32_nchw_to_nhwc_range(
         const uint32_t pixel_count =
             spatial_begin + spatial_count - pixel < 4U ?
             spatial_begin + spatial_count - pixel : 4U;
-        uint32_t channel = 0;
+        uint32_t channel = channel_begin;
 
-        for (; channel + 4U <= channels; channel += 4U) {
+        for (; channel + 4U <= channel_end; channel += 4U) {
             if (pixel_count == 4U) {
                 const float *row0 = source +
                     ((uint64_t)batch_index * channels + channel) * spatial_size + pixel;
@@ -494,7 +490,7 @@ TEE_Result ta_transform_conv2d_fp32_nchw_to_nhwc_range(
                 }
             }
         }
-        for (; channel < channels; ++channel) {
+        for (; channel < channel_end; ++channel) {
             for (uint32_t p = 0; p < pixel_count; ++p) {
                 destination[((uint64_t)batch_index * spatial_size + pixel + p) * channels +
                             channel] =
@@ -791,6 +787,8 @@ TEE_Result ta_execute_conv2d_fp32_indirection_igemm_4x8_range(
     }
 
     output_data = (float *)output->data.ptr;
+    const bool nhwc = output->data.layout == CONFINFER_MODEL_IMAGE_LAYOUT_NHWC;
+    const uint32_t channel_step = nhwc ? n_size : CONFINFER_CONV_IGEMM_NR;
     for (uint32_t n = batch_begin; n < batch_end; ++n) {
         for (uint32_t group = group_begin; group < group_end; ++group) {
             const float * const *table = indirection;
@@ -804,23 +802,16 @@ TEE_Result ta_execute_conv2d_fp32_indirection_igemm_4x8_range(
                     m_end - output_tile : CONFINFER_CONV_IGEMM_MR;
 
                 for (uint32_t output_channel = n_begin; output_channel < n_end;
-                     output_channel += CONFINFER_CONV_IGEMM_NR) {
-                    const uint32_t columns = n_end - output_channel <
-                            CONFINFER_CONV_IGEMM_NR ?
-                        n_end - output_channel : CONFINFER_CONV_IGEMM_NR;
+                     output_channel += channel_step) {
+                    const uint32_t columns = n_end - output_channel < channel_step ?
+                        n_end - output_channel : channel_step;
                     const float *weights = packed_weights +
                         (uint64_t)(group * tiles_per_group +
                                    output_channel / CONFINFER_CONV_IGEMM_NR) *
                         CONFINFER_CONV_IGEMM_NR *
                         (1U + (uint64_t)kernel_elements * in_channels_per_group);
 
-                    /* Cortex-A72 uses XNNPACK's Cortex-A75-tuned 4x8 FMA
-                     * pipeline. Its packed-weight and indirection contracts
-                     * are the contracts above, and NHWC makes every output
-                     * row contiguous, so no adapter or output transpose is
-                     * required. Native NCHW uses the same assembly kernel
-                     * through the trusted tile adapter below. */
-                    if (output->data.layout == CONFINFER_MODEL_IMAGE_LAYOUT_NHWC) {
+                    if (nhwc) {
                         const uint32_t channel_start =
                             group * out_channels_per_group + output_channel;
                         float *output_tile_data = output_data +

@@ -53,12 +53,16 @@ TEE_Result ta_runtime_execute_setup_range(
         range_size > compute->range[0] - range_begin ||
         compute->execution_unit_id >= part->execution_unit_count ||
         compute->transform_id >= part->transform_count) {
+#if CONFINFER_TA_LOG
         EMSG("setup range: invalid envelope");
+#endif
         return TEE_ERROR_BAD_PARAMETERS;
     }
     unit = &part->execution_units[compute->execution_unit_id];
     if (unit->kernel_config_id >= part->kernel_config_count) {
+#if CONFINFER_TA_LOG
         EMSG("setup range: invalid kernel config id");
+#endif
         return TEE_ERROR_BAD_PARAMETERS;
     }
     config = &part->kernel_configs[unit->kernel_config_id];
@@ -72,8 +76,10 @@ TEE_Result ta_runtime_execute_setup_range(
         unit->layer_begin >= part->layer_count ||
         transform->phase != CONFINFER_MODEL_IMAGE_TRANSFORM_EXECUTE ||
         transform->consumer_execution_unit_id != unit->unit_id) {
+#if CONFINFER_TA_LOG
         EMSG("setup range: invalid unit contract kernel=%u layers=%u kind=%u phase=%u",
              config->kernel_id, unit->layer_count, transform->kind, transform->phase);
+#endif
         return TEE_ERROR_BAD_PARAMETERS;
     }
     source_region = ta_runtime_find_partition_memory_region(
@@ -81,13 +87,17 @@ TEE_Result ta_runtime_execute_setup_range(
     destination_region = ta_runtime_find_partition_memory_region(
         part, transform->destination_region_id);
     if (!source_region || !destination_region) {
+#if CONFINFER_TA_LOG
         EMSG("setup range: missing source/destination region");
+#endif
         return TEE_ERROR_BAD_PARAMETERS;
     }
     if (transform->destination_offset > destination_region->size ||
         transform->byte_size >
             destination_region->size - transform->destination_offset) {
+#if CONFINFER_TA_LOG
         EMSG("setup range: transform exceeds destination region");
+#endif
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
@@ -101,8 +111,10 @@ TEE_Result ta_runtime_execute_setup_range(
     source = ta_runtime_partition_region_data(model, part, source_region);
     destination = ta_runtime_partition_region_data(model, part, destination_region);
     if (!input || !output || !source || !destination) {
+#if CONFINFER_TA_LOG
         EMSG("setup range: missing tensor/region input=%p output=%p source=%p destination=%p",
              (void *)input, (void *)output, source, destination);
+#endif
         return TEE_ERROR_BAD_PARAMETERS;
     }
     source_offset = transform->source_offset;
@@ -116,26 +128,15 @@ TEE_Result ta_runtime_execute_setup_range(
     }
 
     if (transform->kind == CONFINFER_MODEL_IMAGE_TRANSFORM_NCHW_TO_NHWC) {
-        uint32_t relative_offset = 0;
-        uint32_t byte_size = 0;
-
-        if (range_begin > UINT32_MAX / sizeof(float) ||
-            range_size > UINT32_MAX / sizeof(float)) {
+        if (input->data.shape.ndim != 4U || input->data.byte_size != transform->byte_size ||
+            !compute->tile[0] || range_size != compute->tile[0] || range_begin % range_size)
             return TEE_ERROR_BAD_PARAMETERS;
-        }
-        relative_offset = range_begin * sizeof(float);
-        byte_size = range_size * sizeof(float);
-        if (
-            relative_offset > transform->byte_size ||
-            byte_size > transform->byte_size - relative_offset) {
-            return TEE_ERROR_BAD_PARAMETERS;
-        }
         return ta_transform_conv2d_fp32_nchw_to_nhwc_range(
             (const float *)(source + source_offset),
             (float *)(destination + transform->destination_offset),
             input->data.shape.dims[0], input->data.shape.dims[1],
             input->data.shape.dims[2], input->data.shape.dims[3],
-            range_begin, range_size);
+            range_begin / range_size, compute->tile[1]);
     }
 
     if (transform->kind == CONFINFER_MODEL_IMAGE_TRANSFORM_BUILD_INDIRECTION) {
@@ -190,10 +191,10 @@ TEE_Result ta_runtime_execute_setup_range(
         }
         if (logical_m >= output_pixels ||
             logical_m % config->mr != 0U ||
-            logical_m_size > config->mr ||
             logical_m_size > output_pixels - logical_m ||
-            (uint64_t)logical_m * bytes_per_m + physical_tile_bytes >
-                transform->byte_size) {
+            (logical_m_size % config->mr && logical_m_size != output_pixels - logical_m) ||
+            (uint64_t)(logical_m / config->mr) + 1U + (logical_m_size - 1U) / config->mr >
+                transform->byte_size / physical_tile_bytes) {
             return TEE_ERROR_BAD_PARAMETERS;
         }
         zero = (float *)ta_runtime_partition_region_data(model, part, zero_region);
@@ -253,12 +254,45 @@ TEE_Result ta_runtime_execute_setup_range(
     if (transform->kind == CONFINFER_MODEL_IMAGE_TRANSFORM_PACK_MATMUL_RHS) {
         ta_value_t *lhs = ta_backend_input(&ctx, 0);
         const uint32_t rank = lhs ? lhs->data.shape.ndim : 0U;
-        const uint32_t k = rank >= 2U ? lhs->data.shape.dims[rank - 1U] : 0U;
-        const uint32_t n = input->data.shape.ndim >= 2U ?
-            input->data.shape.dims[input->data.shape.ndim - 1U] : 0U;
-        const uint32_t batch = k && n ? input->data.shape.elem_count / k / n : 0U;
-        return ta_pack_matmul_rhs_fp32_gio_8(
-            (const float *)(source + source_offset), batch, k, n,
+        const uint32_t k = rank >= 2U && rank <= CONFINFER_VALUE_MAX_DIMS ?
+            lhs->data.shape.dims[rank - 1U] : 0U;
+        const bool goi = transform->flags == CONFINFER_MATMUL_RHS_GOI;
+        if (!k || rank > CONFINFER_VALUE_MAX_DIMS || input->data.shape.ndim != rank ||
+            input->data.dtype != CONFINFER_DTYPE_FP32 ||
+            input->data.shape.dims[rank - (goi ? 1U : 2U)] != k ||
+            transform->flags > CONFINFER_MATMUL_RHS_GOI ||
+            source_region->kind != CONFINFER_MODEL_IMAGE_REGION_VALUE ||
+            destination_region->kind != CONFINFER_MODEL_IMAGE_REGION_MATMUL_PACKED_RHS ||
+            transform->destination_offset % sizeof(float) != 0U)
+            return TEE_ERROR_BAD_PARAMETERS;
+        const uint32_t n = input->data.shape.dims[rank - (goi ? 2U : 1U)];
+        const uint32_t batch = n ? input->data.shape.elem_count / k / n : 0U;
+        if (!batch || (uint64_t)batch * k * n * sizeof(float) != input->data.byte_size ||
+            transform->source_size != input->data.byte_size)
+            return TEE_ERROR_BAD_PARAMETERS;
+        const uint32_t cache = part->unit_bindings[compute->execution_unit_id].cache_peer_plus_one;
+        uint32_t valid = goi ? n : k;
+        if (cache) {
+            if (cache > part->execution_unit_count || cache != compute->range[3] ||
+                range_size != (n + 7U) / 8U || !range_size || range_begin % range_size)
+                return TEE_ERROR_BAD_PARAMETERS;
+            const uint32_t layer = part->execution_units[cache - 1U].layer_begin;
+            if (layer >= part->layer_count) return TEE_ERROR_BAD_PARAMETERS;
+            ctx.layer = &part->layers[layer];
+            const ta_param_t *state = ta_backend_param_by_role(&ctx, CONFINFER_PARAM_ROLE_STATE);
+            const ta_value_t *length = ta_backend_input(&ctx, 2);
+            if (!state || state->role != CONFINFER_PARAM_ROLE_STATE || !state->data.ptr ||
+                state->data.byte_size != input->data.byte_size || !length || !length->data.ptr ||
+                length->data.byte_size != sizeof(int32_t) || length->data.dtype != CONFINFER_DTYPE_INT32)
+                return TEE_ERROR_BAD_PARAMETERS;
+            const int32_t rows = *(const int32_t *)length->data.ptr;
+            if (rows <= 0 || (uint32_t)rows > valid) return TEE_ERROR_BAD_PARAMETERS;
+            valid = (uint32_t)rows;
+            source = state->data.ptr;
+            source_offset = 0;
+        }
+        return ta_pack_matmul_rhs_fp32_x8(
+            (const float *)(source + source_offset), goi, batch, cache ? valid : 0U, k, n,
             (float *)(destination + transform->destination_offset),
             transform->byte_size, range_begin, range_size);
     }

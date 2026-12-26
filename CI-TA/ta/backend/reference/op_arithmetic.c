@@ -296,7 +296,7 @@ TEE_Result ta_execute_concat_fp32(ta_layer_exec_ctx_t *ctx)
         axis_dim = input->data.shape.dims[(uint32_t)axis];
         src = (float *)input->data.ptr;
         for (o = 0; o < outer; ++o) {
-            TEE_MemMove(dst + (o * output->data.shape.dims[(uint32_t)axis] + axis_offset) * inner,
+            ta_copy_bytes(dst + (o * output->data.shape.dims[(uint32_t)axis] + axis_offset) * inner,
                         src + o * axis_dim * inner,
                         axis_dim * inner * sizeof(float));
         }
@@ -308,8 +308,32 @@ TEE_Result ta_execute_concat_fp32(ta_layer_exec_ctx_t *ctx)
     return TEE_SUCCESS;
 }
 
+TEE_Result ta_execute_concat_append_x32(ta_layer_exec_ctx_t *ctx,
+                                        uint32_t begin, uint32_t count, bool split)
+{
+    ta_value_t *prefix = ta_backend_input(ctx, 0);
+    ta_value_t *suffix = ta_backend_input(ctx, 1);
+    ta_value_t *out = ta_backend_output(ctx, 0);
+    if (!prefix || !suffix || !out || !out->data.ptr || !suffix->data.ptr ||
+        prefix->data.ptr != out->data.ptr ||
+        (uint64_t)prefix->data.byte_size + suffix->data.byte_size != out->data.byte_size ||
+        (uint64_t)suffix->data.shape.elem_count * sizeof(float) != suffix->data.byte_size)
+        return TEE_ERROR_BAD_PARAMETERS;
+    const uint32_t length = suffix->data.shape.elem_count;
+    if (!split) {
+        if (begin != 0 || count != 1) return TEE_ERROR_BAD_PARAMETERS;
+        count = length;
+    }
+    if (!count || begin >= length || count > length - begin)
+        return TEE_ERROR_BAD_PARAMETERS;
+    ta_copy_bytes((uint8_t *)out->data.ptr + prefix->data.byte_size + begin * sizeof(float),
+                (const float *)suffix->data.ptr + begin, count * sizeof(float));
+    return TEE_SUCCESS;
+}
+
 TEE_Result ta_execute_concat_x32_copy_nc_range(ta_layer_exec_ctx_t *ctx,
-                                                uint32_t begin, uint32_t count)
+                                                uint32_t begin, uint32_t count,
+                                                bool contiguous)
 {
     const confinfer_model_image_axis_attr_t *attr = NULL;
     ta_value_t *output = NULL;
@@ -330,7 +354,9 @@ TEE_Result ta_execute_concat_x32_copy_nc_range(ta_layer_exec_ctx_t *ctx,
     for (uint32_t i = 0; i < (uint32_t)axis; ++i) outer *= output->data.shape.dims[i];
     for (uint32_t i = (uint32_t)axis + 1U; i < output->data.shape.ndim; ++i)
         inner *= output->data.shape.dims[i];
-    if (begin >= outer || count > outer - begin) return TEE_ERROR_BAD_PARAMETERS;
+    const uint32_t limit = contiguous ? output->data.shape.elem_count : outer;
+    if ((contiguous && outer != 1U) || begin >= limit || count > limit - begin)
+        return TEE_ERROR_BAD_PARAMETERS;
 
     for (uint32_t input_index = 0; input_index < ctx->layer->input_value_count; ++input_index) {
         ta_value_t *input = ta_backend_input(ctx, input_index);
@@ -342,11 +368,24 @@ TEE_Result ta_execute_concat_x32_copy_nc_range(ta_layer_exec_ctx_t *ctx,
             if (i != (uint32_t)axis && input->data.shape.dims[i] != output->data.shape.dims[i])
                 return TEE_ERROR_BAD_PARAMETERS;
         axis_dim = input->data.shape.dims[(uint32_t)axis];
-        for (uint32_t row = begin; row < begin + count; ++row)
-            TEE_MemMove((float *)output->data.ptr +
-                            ((uint64_t)row * output->data.shape.dims[(uint32_t)axis] + axis_offset) * inner,
-                        (const float *)input->data.ptr + (uint64_t)row * axis_dim * inner,
-                        (size_t)axis_dim * inner * sizeof(float));
+        if (axis_dim > output->data.shape.dims[axis] - axis_offset)
+            return TEE_ERROR_BAD_PARAMETERS;
+        if (contiguous) {
+            const uint32_t start = axis_offset * inner;
+            const uint32_t stop = (axis_offset + axis_dim) * inner;
+            const uint32_t lo = begin > start ? begin : start;
+            const uint32_t hi = begin + count < stop ? begin + count : stop;
+            if (lo < hi)
+                ta_copy_bytes((float *)output->data.ptr + lo,
+                            (const float *)input->data.ptr + (lo - start),
+                            (size_t)(hi - lo) * sizeof(float));
+        } else {
+            for (uint32_t row = begin; row < begin + count; ++row)
+                ta_copy_bytes((float *)output->data.ptr +
+                                ((uint64_t)row * output->data.shape.dims[axis] + axis_offset) * inner,
+                            (const float *)input->data.ptr + (uint64_t)row * axis_dim * inner,
+                            (size_t)axis_dim * inner * sizeof(float));
+        }
         axis_offset += axis_dim;
     }
     return axis_offset == output->data.shape.dims[(uint32_t)axis] ?

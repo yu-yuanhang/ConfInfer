@@ -379,4 +379,22 @@ typedef struct {
     uint32_t worker_slot;
 } confinfer_parallel_worker_rsp_t;
 
+/* 每次调用独立计数。扩展响应保留原前缀，旧 CA 仍可只申请基础响应。 */
+typedef struct {
+    uint32_t entry;
+    uint32_t barrier;
+    uint32_t exit;
+} confinfer_wait_stats_t;
+
+typedef struct {
+    confinfer_parallel_execute_rsp_t response;
+    confinfer_wait_stats_t waits;
+} confinfer_parallel_execute_profile_t;
+
+typedef struct {
+    confinfer_parallel_worker_rsp_t response;
+    confinfer_wait_stats_t waits;
+} confinfer_parallel_worker_profile_t;
+
+
 #endif

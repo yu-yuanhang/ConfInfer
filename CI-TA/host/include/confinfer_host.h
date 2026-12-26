@@ -106,10 +106,28 @@ TEEC_Result confinfer_teec_parallel_execute(
     size_t output_blob_size,
     confinfer_parallel_execute_rsp_t *rsp,
     uint32_t *err_origin);
+
+TEEC_Result confinfer_teec_parallel_execute_profiled(
+    confinfer_teec_client_t *client,
+    const confinfer_parallel_execute_req_t *req,
+    const void *input_blob,
+    size_t input_blob_size,
+    void *output_blob,
+    size_t output_blob_size,
+    confinfer_parallel_execute_rsp_t *rsp,
+    confinfer_wait_stats_t *waits,
+    uint32_t *err_origin);
 TEEC_Result confinfer_teec_parallel_worker(
     confinfer_teec_client_t *client,
     const confinfer_parallel_worker_req_t *req,
     confinfer_parallel_worker_rsp_t *rsp,
+    uint32_t *err_origin);
+
+TEEC_Result confinfer_teec_parallel_worker_profiled(
+    confinfer_teec_client_t *client,
+    const confinfer_parallel_worker_req_t *req,
+    confinfer_parallel_worker_rsp_t *rsp,
+    confinfer_wait_stats_t *waits,
     uint32_t *err_origin);
 TEEC_Result confinfer_teec_attach_model(
     confinfer_teec_client_t *client,

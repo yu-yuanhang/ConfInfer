@@ -85,7 +85,7 @@ TEE_Result ta_execute_dropout_fp32(ta_layer_exec_ctx_t *ctx)
     }
 
     // 当前 TA 路径默认按推理语义处理 Dropout，即直接透传。
-    TEE_MemMove(output->data.ptr, input->data.ptr, input->data.byte_size);
+    ta_copy_bytes(output->data.ptr, input->data.ptr, input->data.byte_size);
     return TEE_SUCCESS;
 }
 

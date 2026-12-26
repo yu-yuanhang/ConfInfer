@@ -13,6 +13,7 @@
 #include <ops.h>
 #include <trustinfer.h>
 
+#include "model_timing.h"
 #include "test_support.h"
 
 using namespace Kernel;
@@ -174,7 +175,7 @@ ModelResult run_profile(const char* model_name, Graph& graph,
     result.execute = perf::run(
         std::string("model-") + model_name + "/" + profile_name,
         [&]() { network.run({&runtime_input}, {&runtime_output}); },
-        perf::PerfConfig(0, 1, true));
+        model_timing());
     std::cout << "[model-" << model_name << "] profile=" << profile_name
               << ' ' << perf::format_stats(result.execute) << std::endl;
     EXIT_ERROR_CHECK_EQ(nullptr, runtime_output.data.ptr,

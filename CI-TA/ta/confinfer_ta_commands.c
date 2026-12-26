@@ -224,12 +224,14 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
     uint32_t span_handle = 0;
     bool region_released = true;
     TEE_Result res = TEE_SUCCESS;
-    const char *failure_stage = "request validation";
+    const char *failure_stage __maybe_unused = "request validation";
 
     if (!session || param_types != exp_param_types ||
         params[0].memref.size != sizeof(*req) ||
         params[1].memref.size < sizeof(*rsp)) {
+#if CONFINFER_TA_LOG
         EMSG("TrustSpan prepare rejected command parameters");
+#endif
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
@@ -240,7 +242,9 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
         req->model_id == CONFINFER_INVALID_MODEL_ID || !req->image_size ||
         !req->phys_addr || req->region_size != req->image_size ||
         (uint64_t)(size_t)req->region_size != req->region_size) {
+#if CONFINFER_TA_LOG
         EMSG("TrustSpan prepare rejected request");
+#endif
         return TEE_ERROR_BAD_PARAMETERS;
     }
 
@@ -302,7 +306,9 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
             if (model) {
                 model->region_handle = span_handle;
             }
+#if CONFINFER_TA_LOG
             EMSG("TrustSpan prepare release failed: res=0x%x", release_res);
+#endif
         }
     }
 
@@ -313,12 +319,14 @@ TEE_Result confinfer_ta_prepare_model_image_trustspan(void *sess_ctx,
     if (res != TEE_SUCCESS && region_released) {
         rsp->flags |= CONFINFER_PREPARE_MODEL_IMAGE_RSP_FLAG_REGION_RELEASED;
     }
+#if CONFINFER_TA_LOG
     if (res != TEE_SUCCESS) {
         EMSG("TrustSpan prepare failed at %s: res=0x%x model_id=%u image_size=%u "
              "mapped_size=%llu region_released=%u",
              failure_stage, res, req->model_id, req->image_size,
              (unsigned long long)mapped_size, region_released);
     }
+#endif
     params[1].memref.size = sizeof(*rsp);
     return res;
 }
@@ -491,7 +499,7 @@ TEE_Result confinfer_ta_prepare_model_image_chunk(void *sess_ctx,
      * 接收端无需实现随机 offset 重组逻辑
      */
     if (req->chunk_size > 0) {
-        TEE_MemMove(upload->buffer + req->chunk_offset, chunk_data, req->chunk_size);
+        ta_copy_bytes(upload->buffer + req->chunk_offset, chunk_data, req->chunk_size);
     }
     upload->received_size += req->chunk_size;
 
@@ -748,7 +756,7 @@ TEE_Result confinfer_ta_exec_partition_input_chunk(void *sess_ctx,
     }
 
     if (req->chunk_size > 0) {
-        TEE_MemMove(upload->input_buffer + req->chunk_offset, chunk_data, req->chunk_size);
+        ta_copy_bytes(upload->input_buffer + req->chunk_offset, chunk_data, req->chunk_size);
     }
     upload->received_input_bytes += req->chunk_size;
 
@@ -877,7 +885,7 @@ TEE_Result confinfer_ta_exec_partition_output_chunk(void *sess_ctx,
     }
 
     if (req->chunk_size > 0) {
-        TEE_MemMove(chunk_data, upload->output_buffer + req->chunk_offset, req->chunk_size);
+        ta_copy_bytes(chunk_data, upload->output_buffer + req->chunk_offset, req->chunk_size);
     }
 
     TEE_MemFill(rsp, 0, sizeof(*rsp));

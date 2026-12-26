@@ -89,11 +89,6 @@ typedef struct {
 } ta_layer_attr_t;
 
 struct ta_layer {
-    /*
-     * 此处不嵌入复制后的 input output param 数组
-     * 而是保留 ref 与 param 切片起点
-     * 从而让 layer 保持为 image 布局上的轻量运行时视图
-     */
     confinfer_layer_id_t layer_id;
     uint32_t layer_type;
     uint32_t layer_flags;
@@ -101,8 +96,8 @@ struct ta_layer {
     uint32_t input_value_count;
     uint32_t output_value_count;
     uint32_t param_ref_count;
-    const confinfer_model_image_value_ref_t *input_refs;
-    const confinfer_model_image_value_ref_t *output_refs;
+    ta_value_t *const *inputs;
+    ta_value_t *const *outputs;
     const confinfer_model_image_param_ref_t *param_refs;
     uint32_t param_begin;
     ta_layer_attr_t attr;
@@ -122,7 +117,10 @@ struct ta_param {
 typedef struct {
     const float *data;
     uint32_t byte_size;
-} ta_packed_parameter_binding_t;
+    uint32_t cache_peer_plus_one;
+    const confinfer_model_image_transform_t *pack;
+    const confinfer_model_image_transform_t *indirection;
+} ta_unit_binding_t;
 
 struct ta_partition {
     /*
@@ -140,10 +138,6 @@ struct ta_partition {
     uint32_t internal_count;
     uint32_t value_count;
     uint32_t param_count;
-    /*
-     * 计划表始终直接指向 model image。每次 invocation 另行创建短生命周期
-     * per-tile state，因此 partition 不保存跨调用的 scheduler 状态。
-     */
     uint32_t execution_unit_count;
     uint32_t compute_count;
     uint32_t kernel_config_count;
@@ -162,7 +156,8 @@ struct ta_partition {
     ta_layer_t *layers;
     ta_value_t *values;
     ta_param_t *params;
-    ta_packed_parameter_binding_t *packed_parameter_bindings;
+    ta_value_t **value_refs;
+    ta_unit_binding_t *unit_bindings;
 };
 
 struct ta_model {
@@ -254,6 +249,8 @@ TEE_Result ta_runtime_partition_input_bytes(const ta_partition_t *part,
                                             uint32_t *byte_size);
 TEE_Result ta_runtime_partition_output_bytes(const ta_partition_t *part,
                                              uint32_t *byte_size);
+void ta_copy_bytes(void *dst, const void *src, size_t bytes);
+
 TEE_Result ta_runtime_import_partition_inputs(ta_partition_t *part,
                                               const uint8_t *input_blob,
                                               uint32_t input_blob_size);

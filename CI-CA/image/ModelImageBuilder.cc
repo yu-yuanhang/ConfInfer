@@ -1,5 +1,6 @@
 #include <sequence.h>
 #include <confinfer_slice.h>
+#include <confinfer_concat_param.h>
 #include <confinfer_transpose.h>
 #include <image/ModelImage.h>
 #include <image/ModelImageKernelRequirements.h>
@@ -511,7 +512,14 @@ void append_bias_add_attr(ModelImageLayerDesc& desc,
     append_attr_blob(desc, attr, blob);
 }
 
+bool goi_rhs(const ModelImagePartitionPlan& plan, confinfer_value_id_t id)
+{
+    return std::find(plan.goi_rhs_ids.begin(), plan.goi_rhs_ids.end(), id) !=
+        plan.goi_rhs_ids.end();
+}
+
 void append_layer_attr(Kernel::core::Layer *layer,
+                       const ModelImagePartitionPlan& plan,
                        ModelImageLayerDesc& desc,
                        std::vector<uint8_t>& blob)
 {
@@ -569,6 +577,10 @@ void append_layer_attr(Kernel::core::Layer *layer,
         auto* op = dynamic_cast<Kernel::core::Transpose_L*>(layer);
         confinfer_transpose_attr_t attr = {};
         std::copy(op->permutation().begin(), op->permutation().end(), attr.perm);
+        if (goi_rhs(plan, layer->output(0).id)) {
+            const auto rank = op->permutation().size();
+            std::swap(attr.perm[rank-2], attr.perm[rank-1]);
+        }
         EXIT_ERROR_CHECK_EQ(false, confinfer_plan_transpose(layer->input(0).data.shape.ndim,
             layer->input(0).data.shape.dims, attr.perm, &attr.plan), "Invalid transpose plan");
         append_attr_blob(desc, attr, blob);
@@ -661,17 +673,16 @@ void plan_phase_groups(PartitionImageData& part, uint32_t slots)
             !std::equal(first.tile, first.tile + 2, second.tile)) return false;
         const auto& u = part.execution_units[first.execution_unit_id];
         const auto& v = part.execution_units[second.execution_unit_id];
-        auto local = [](uint32_t k) {
-            return k == CONFINFER_MODEL_IMAGE_KERNEL_RELU_FP32_NEON ||
-                k == CONFINFER_MODEL_IMAGE_KERNEL_SIGMOID_FP32_NEONFMA_U16 ||
-                k == CONFINFER_MODEL_IMAGE_KERNEL_BATCHNORM2D_FP32_NEON;
-        };
-        if (u.layer_count != 1U || v.layer_count != 1U ||
-            !local(part.kernel_configs[u.kernel_config_id].kernel_id) ||
-            !local(part.kernel_configs[v.kernel_config_id].kernel_id)) return false;
+        if (u.layer_count != 1U || v.layer_count != 1U) return false;
+        const uint32_t inputs = confinfer_pointwise_edge_inputs(
+            part.kernel_configs[u.kernel_config_id].kernel_id,
+            part.kernel_configs[v.kernel_config_id].kernel_id, tiles(first), slots);
         const auto& x = part.layer_ios[u.layer_begin]; const auto& y = part.layer_ios[v.layer_begin];
-        return x.output_ref_count == 1U && y.input_ref_count == 1U &&
-            part.output_refs[x.output_ref_begin].value_id == part.input_refs[y.input_ref_begin].value_id;
+        if (!inputs || x.output_ref_count != 1U || y.input_ref_count != inputs) return false;
+        for (uint32_t i = 0; i < inputs; ++i)
+            if (part.output_refs[x.output_ref_begin].value_id ==
+                part.input_refs[y.input_ref_begin + i].value_id) return true;
+        return false;
     };
     for (uint32_t phase = 0; phase < part.computes.size();) {
         auto& head = part.computes[phase];
@@ -688,9 +699,11 @@ void plan_phase_groups(PartitionImageData& part, uint32_t slots)
                 head.range[0] == next.range[3] && head.tile[0] == next.tile[1] &&
                 tiles(head) >= slots && tiles(head) + tiles(next) <= UINT32_MAX) {
                 head.group_kind = CONFINFER_PHASE_CONV_INDIRECTION; head.group_span = 2U;
-            } else if (pointwise(phase, phase + 1U) && tiles(head) >= slots) {
+            } else if (pointwise(phase, phase + 1U)) {
+                const uint32_t limit = tiles(head) == 1U ? CONFINFER_GATE_CHAIN_MAX : UINT32_MAX;
                 uint32_t span = 2U;
-                while (phase + span < part.computes.size() && pointwise(phase + span - 1U, phase + span)) ++span;
+                while (span < limit && phase + span < part.computes.size() &&
+                       pointwise(phase + span - 1U, phase + span)) ++span;
                 if (tiles(head) * span <= UINT32_MAX) {
                     head.group_kind = CONFINFER_PHASE_POINTWISE_CHAIN; head.group_span = span;
                 }
@@ -702,6 +715,18 @@ void plan_phase_groups(PartitionImageData& part, uint32_t slots)
         }
         phase += head.group_span;
     }
+}
+
+// XNNPACK dynamic GEMM callbacks may span multiple MR blocks. Plan the
+// initial per-slot half range for the shared cursor, or all rows for one slot.
+static uint32_t gemm_row_tile(uint32_t rows, uint32_t mr, uint32_t slots)
+{
+    EXIT_ERROR_CHECK_EQ(true, !rows || !mr || !slots, "Invalid GEMM row domain");
+    const uint64_t blocks = (uint64_t(rows) + mr - 1U) / mr;
+    const uint64_t chunks = slots == 1U ? 1U : 2ULL * slots;
+    const uint64_t tile = std::max<uint64_t>(1U, blocks / chunks) * mr;
+    EXIT_ERROR_CHECK_EQ(true, tile > UINT32_MAX, "GEMM row tile overflow");
+    return static_cast<uint32_t>(tile);
 }
 
 PartitionImageData build_partition_image(
@@ -792,6 +817,8 @@ PartitionImageData build_partition_image(
         desc.layout = plan_uses_nhwc_value(plan, desc.value_id) ?
             CONFINFER_MODEL_IMAGE_LAYOUT_NHWC : CONFINFER_MODEL_IMAGE_LAYOUT_NATIVE;
         append_dims(desc.dims, desc.ndim, value->data.shape);
+        if (goi_rhs(plan, desc.value_id))
+            std::swap(desc.dims[desc.ndim-2], desc.dims[desc.ndim-1]);
         out.values.push_back(desc);
         EXIT_ERROR_CHECK_EQ(false, value_index.emplace(desc.value_id, i).second,
                             "Partition contains duplicate value ids");
@@ -807,11 +834,14 @@ PartitionImageData build_partition_image(
         const ModelImageValueDesc& source = out.values[source_it->second];
         EXIT_ERROR_CHECK_NE(CONFINFER_MODEL_IMAGE_VALUE_STORAGE_RUNTIME_DATA,
                             source.storage, "Alias source has no runtime storage");
-        EXIT_ERROR_CHECK_NE(output.byte_size, source.byte_size,
-                            "Alias value byte size mismatch");
+        EXIT_ERROR_CHECK_EQ(true, source.data_offset == CONFINFER_MODEL_IMAGE_INVALID_DATA_OFFSET ||
+                            alias.byte_offset > source.byte_size ||
+                            output.byte_size > source.byte_size - alias.byte_offset ||
+                            alias.byte_offset % CONFINFER_MODEL_IMAGE_ALIGNMENT,
+                            "Invalid alias subrange");
         EXIT_ERROR_CHECK_NE(output.dtype, source.dtype,
                             "Alias value dtype mismatch");
-        output.data_offset = source.data_offset;
+        output.data_offset = source.data_offset + alias.byte_offset;
     }
     const auto value_region = std::find_if(
         plan.memory_regions.begin(), plan.memory_regions.end(),
@@ -857,7 +887,7 @@ PartitionImageData build_partition_image(
         layer_desc.flags = layer->lf();
         layer_desc.workspace_bytes = layer->workspaceSize();
         layer_desc.topo_index = static_cast<uint32_t>(topo_index);
-        append_layer_attr(layer, layer_desc, out.attr_blob);
+        append_layer_attr(layer, plan, layer_desc, out.attr_blob);
         out.layers.push_back(layer_desc);
 
         layer_io.layer_id = layer_desc.layer_id;
@@ -1034,6 +1064,22 @@ PartitionImageData build_partition_image(
             { tile[0], tile[1] }, 0,
         });
     };
+    auto append_layout = [&](uint32_t unit_id, uint32_t transform_id,
+                             const ModelImageValueDesc& input) {
+        const uint32_t batch = input.dims[0];
+        const uint32_t channels = input.dims[1];
+        const uint32_t pixels = input.dims[2] * input.dims[3];
+        const uint32_t blocks = confinfer_x32_blocks(channels) * confinfer_x32_blocks(pixels);
+        if (execution_slots > 1U && blocks > 1U) {
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_NCHW_TO_NHWC_1D,
+                           unit_id, transform_id, {batch * blocks, 0, 0, 0},
+                           {1U, CONFINFER_TRANSPOSE_X32_TILE});
+        } else {
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_NCHW_TO_NHWC_1D,
+                           unit_id, transform_id, {input.elem_count, 0, 0, 0},
+                           {input.elem_count / batch, 0});
+        }
+    };
 
     for (const ModelImageExecutionUnit& unit : out.execution_units) {
         const ModelImageKernelConfig& config =
@@ -1076,7 +1122,8 @@ PartitionImageData build_partition_image(
                            unit.unit_id,
                            CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
                            { n, m, 0, 0 },
-                           { config.nc ? config.nc : config.nr, config.mr });
+                           { config.nc ? config.nc : config.nr,
+                             gemm_row_tile(m, config.mr, execution_slots) });
             continue;
         }
 
@@ -1091,7 +1138,7 @@ PartitionImageData build_partition_image(
             const uint32_t rank = lhs.ndim;
             const uint32_t m = lhs.dims[rank - 2U];
             const uint32_t k = lhs.dims[rank - 1U];
-            const uint32_t n = rhs.dims[rank - 1U];
+            const uint32_t n = rhs.dims[rank - (goi_rhs(plan, rhs_id) ? 2U : 1U)];
             const uint32_t batch = lhs.elem_count / m / k;
             const auto transform = std::find_if(
                 out.transforms.begin(), out.transforms.end(),
@@ -1101,13 +1148,16 @@ PartitionImageData build_partition_image(
                 });
             EXIT_ERROR_CHECK_EQ(out.transforms.end(), transform,
                                 "Packed MatMul has no RHS transform");
+            const uint32_t cache = plan.units.at(unit.unit_id).cache_source_plus_one;
+            const uint32_t blocks = (n + 7U) / 8U;
             append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_PACK_1D,
                            unit.unit_id, transform->transform_id,
-                           { batch * ((n + 7U) / 8U), k, n, 0 }, { 1, 0 });
+                           { batch * blocks, k, n, cache }, { cache ? blocks : 1U, 0 });
             append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_MATMUL_3D,
                            unit.unit_id, CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
                            { batch, n, m, 0 },
-                           { config.nc ? config.nc : config.nr, config.mr });
+                           { config.nc ? config.nc : config.nr,
+                             gemm_row_tile(m, config.mr, execution_slots) });
             continue;
         }
 
@@ -1132,6 +1182,8 @@ PartitionImageData build_partition_image(
             config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADD_FP32_NEON_U8 ||
             config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MULC_FP32_NEON_U8 ||
             config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MUL_FP32_NEON_U8 ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_AVGPOOL2D_RSUM ||
+            config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_ADAPTIVE_MAXPOOL2D_RMAX ||
             config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_BIAS_ADD_FP32_NEON_U8) {
             append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
                            unit.unit_id,
@@ -1192,13 +1244,12 @@ PartitionImageData build_partition_image(
         if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_X32_NEON ||
             config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_BLOCKS ||
             config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_TRANSPOSE_COPY) {
-            auto* op = dynamic_cast<Kernel::core::Transpose_L*>(part.topo()[unit.layer_begin]);
-            confinfer_transpose_plan_t transpose = {};
-            EXIT_ERROR_CHECK_EQ(false, confinfer_plan_transpose(op->input(0).data.shape.ndim,
-                op->input(0).data.shape.dims, op->permutation().data(), &transpose), "Invalid transpose compute");
+            confinfer_transpose_attr_t attr = {};
+            std::memcpy(&attr, out.attr_blob.data() + out.layers[unit.layer_begin].attr_off,
+                        sizeof(attr));
             append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
                            unit.unit_id, CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
-                           { transpose.task_count, 0, 0, 0 }, { 1, 0 });
+                           { attr.plan.task_count, 0, 0, 0 }, { 1, 0 });
             continue;
         }
         if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_CSR_FP32_SPMM) {
@@ -1234,6 +1285,14 @@ PartitionImageData build_partition_image(
                 {plan.tasks, 0, 0, 0}, {plan.tile, 0});
             continue;
         }
+        if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_APPEND_X32) {
+            const auto& suffix = part.topo()[unit.layer_begin]->input(1);
+            const uint32_t range = config.nc == 1U ? 1U : suffix.data.shape.size;
+            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
+                           unit.unit_id, CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                           { range, 0, 0, 0 }, { config.nc, 0 });
+            continue;
+        }
         if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_CONCAT_X32_COPY_NC) {
             const auto *concat = dynamic_cast<const Kernel::core::Concat_L *>(
                 part.topo()[unit.layer_begin]);
@@ -1244,16 +1303,13 @@ PartitionImageData build_partition_image(
                 outer *= output.dims[i];
             append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
                            unit.unit_id, CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
-                           { outer, 0, 0, 0 }, { 1, 0 });
+                           { config.nc == CONFINFER_COPY_X32_TILE ? output.elem_count : outer,
+                             0, 0, 0 }, { config.nc, 0 });
             continue;
         }
 
-        if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW) {
-            append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
-                           unit.unit_id, CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
-                           { 1, 0, 0, 0 }, { 1, 0 });
+        if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_INFERENCE_ALIAS_VIEW)
             continue;
-        }
 
         if (config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_MAXPOOL2D_FP32_RANGE ||
             config.kernel_id == CONFINFER_MODEL_IMAGE_KERNEL_AVGPOOL2D_FP32_RANGE ||
@@ -1262,19 +1318,15 @@ PartitionImageData build_partition_image(
             const confinfer_value_id_t input_id =
                 out.execution_unit_input_refs[unit.input_ref_begin].value_id;
             const ModelImageValueDesc& input = out.values.at(value_index.at(input_id));
-            const uint32_t batch_elements = input.elem_count / input.dims[0];
             const uint32_t output_pixels = output.dims[2] * output.dims[3];
             for (const ModelImageTransform& transform : out.transforms) {
                 if (transform.consumer_execution_unit_id != unit.unit_id) continue;
-                append_compute(
-                    transform.kind == CONFINFER_MODEL_IMAGE_TRANSFORM_NCHW_TO_NHWC ?
-                        CONFINFER_MODEL_IMAGE_COMPUTE_NCHW_TO_NHWC_1D :
-                        CONFINFER_MODEL_IMAGE_COMPUTE_INDIRECTION_1D,
-                    unit.unit_id, transform.transform_id,
-                    { transform.kind == CONFINFER_MODEL_IMAGE_TRANSFORM_NCHW_TO_NHWC ?
-                          input.elem_count : output_pixels, 0, 0, 0 },
-                    { transform.kind == CONFINFER_MODEL_IMAGE_TRANSFORM_NCHW_TO_NHWC ?
-                          batch_elements : 1U, 0 });
+                if (transform.kind == CONFINFER_MODEL_IMAGE_TRANSFORM_NCHW_TO_NHWC)
+                    append_layout(unit.unit_id, transform.transform_id, input);
+                else
+                    append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_INDIRECTION_1D,
+                                   unit.unit_id, transform.transform_id,
+                                   {output_pixels, 0, 0, 0}, {1U, 0});
             }
             append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
                            unit.unit_id, CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
@@ -1304,6 +1356,8 @@ PartitionImageData build_partition_image(
         const uint32_t n = depthwise ? conv->outChannels() :
             conv->outChannels() / groups;
         const uint32_t m = output.dims[2] * output.dims[3];
+        const uint32_t row_tile = depthwise ? config.mr :
+            gemm_row_tile(m, config.mr, execution_slots);
 
         for (const ModelImageTransform& transform : out.transforms) {
             if (transform.consumer_execution_unit_id != unit.unit_id ||
@@ -1311,28 +1365,30 @@ PartitionImageData build_partition_image(
                 continue;
             }
             if (transform.kind == CONFINFER_MODEL_IMAGE_TRANSFORM_NCHW_TO_NHWC) {
-                const uint32_t batch_elements = input.dims[0] ?
-                    input.elem_count / input.dims[0] : 0U;
-                append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_NCHW_TO_NHWC_1D,
-                               unit.unit_id, transform.transform_id,
-                               { input.elem_count, 0, 0, 0 },
-                               { batch_elements, 0 });
+                append_layout(unit.unit_id, transform.transform_id, input);
             } else if (transform.kind ==
                        CONFINFER_MODEL_IMAGE_TRANSFORM_BUILD_INDIRECTION) {
                 append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_INDIRECTION_1D,
                                unit.unit_id, transform.transform_id,
                                { depthwise ? output.dims[2] : m, 0, 0, 0 },
-                               { depthwise ? 1U : config.mr, 0 });
+                               { depthwise ? 1U : row_tile, 0 });
             }
         }
         append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_CONV_4D,
                        unit.unit_id,
                        CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
                        { batch, groups, n, depthwise ? output.dims[2] : m },
-                       { config.nc ? config.nc : config.nr, config.mr });
+                       { config.nc ? config.nc : config.nr, row_tile });
     }
 
 
+    // The invocation contract requires one entry even for a view-only partition.
+    if (out.computes.empty() && !out.execution_units.empty()) {
+        append_compute(CONFINFER_MODEL_IMAGE_COMPUTE_ELEMENTWISE_1D,
+                       out.execution_units.back().unit_id,
+                       CONFINFER_MODEL_IMAGE_INVALID_TRANSFORM_ID,
+                       { 1, 0, 0, 0 }, { 1, 0 });
+    }
     plan_phase_groups(out, execution_slots);
 
     /* REE only reserves capacity. TEE independently derives every offset and

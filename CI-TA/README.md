@@ -4,20 +4,13 @@
 
 `CI-TA` 是 ConfInfer 的 TEE 相关源码主目录。
 
-当前唯一源码修改入口固定为：
+源码入口是当前项目下的 `CI/ConfInfer/CI-TA`，同步目标是同一项目下的
+`optee_examples/CI-TA`。这些目录可以通过符号链接在多个项目间共享。
 
-`/home/yyh/2.Programs/2.workplace/optee_qemuv8/optee_doc-3.22.0/CI/ConfInfer/CI-TA`
-
-这里是唯一的源码修改入口，后续所有代码修改都应先落在这里。
-
-当前按两种构建环境组织：
-
-1. 本地独立交叉编译
-   - 位置：当前目录
-   - 目标：先在主机上编 `host` 静态库、后续再补本地实验构建链
-2. OP-TEE example 工程编译
-   - 位置：`/home/yyh/2.Programs/2.workplace/optee_qemuv8/optee_doc-3.22.0/optee_examples/CI-TA`
-   - 目标：接入 OP-TEE 自己的 example 构建流程
+正式构建由当前项目的 `build/Makefile` 驱动：Buildroot 复制 `optee_examples`
+到自己的包构建目录，在其中用 `O=out` 编译 TA，安装到当前项目
+`out-br/target/lib/optee_armtz/`。不在 CI-TA 源码目录生成构建中间文件。
+独立 host 静态库仅是辅助构建，输出到当前项目 `.codex_build/ci-ta/host/`。
 
 ## 目录说明
 
@@ -35,7 +28,7 @@
 ## 当前原则
 
 - 这里不保留无关模板文件
-- 这里不保留 Android / CMake 兼容文件
+- Android / CMake 入口供对应的上层构建系统使用
 - 这里尽量不保留生成产物
 - 这里是源码主仓，`optee_examples/CI-TA` 不直接手工修改，由脚本同步
 
@@ -70,3 +63,23 @@ bash CI/ConfInfer/CI-TA/scripts/sync_to_optee_examples.sh
 ```bash
 bash CI/ConfInfer/CI-TA/scripts/sync_to_optee_examples.sh --check
 ```
+
+## 多项目路径选择
+
+在目标项目目录中执行上述脚本，或显式指定 `PROJECT_ROOT=/path/to/project`。
+脚本保留逻辑路径以识别符号链接所属的项目，不回退到固定 FVP 路径。
+直接进入共享源码的物理目录而无法识别项目时，需要显式指定根目录。
+
+- CA CMake：可指定 `-DCONFINFER_PROJECT_ROOT=/path/to/project`；工具链来自该项目的
+  `out-br/host`，默认部署至该项目的 `out-br/target/usr/lib64`。
+- demo：`make PROJECT_ROOT=/path/to/project`；输出在该项目 `.codex_build/1-optee-demo`，
+  部署到该项目 `out-br/target/root/confinfer_demo`。
+- 从其他目录用 `make -C` 进入共享源码时，应显式传入 `PROJECT_ROOT`。
+- 各项目分别使用自己的 CMake 构建目录，例如 `$PROJECT_ROOT/.codex_build/ca-ts0`，
+  并显式开启 `-DCONFINFER_USE_BUILDROOT_AARCH64=ON`。不要跨项目复用共享 CI 内已有的
+  `build_aarch_0/CMakeCache.txt`：其中保存的是上一项目的工具链和部署路径。
+- 手动调用 CI-TA 的顶层、host 或 ta Makefile 必须指定 `O` 输出目录。
+  正式 Buildroot 构建原本已传入 `O=out`，不受此要求影响。
+
+共享源码意味着同步结果对共享它的项目都可见；项目路径选择不等于复制、隔离系统源码。
+整机仍使用目标项目原有的 `build/Makefile` 和平台参数，不由本目录替换构建入口。

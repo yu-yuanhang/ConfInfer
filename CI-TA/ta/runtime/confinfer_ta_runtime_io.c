@@ -1,8 +1,21 @@
 #include <stdint.h>
+#include <string.h>
 
 #include <tee_internal_api.h>
 
 #include <confinfer_ta_runtime.h>
+
+/* 参考 XNNPACK xx-copy scalar-memcpy，重叠区间保留原有移动语义。 */
+void ta_copy_bytes(void *dst, const void *src, size_t bytes)
+{
+    const uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
+    if (!bytes || d == s)
+        return;
+    if ((d >= s ? d - s : s - d) >= bytes)
+        memcpy(dst, src, bytes);
+    else
+        TEE_MemMove(dst, src, bytes);
+}
 
 static TEE_Result partition_role_bytes(const ta_partition_t *part,
                                        uint32_t role,
@@ -67,7 +80,7 @@ TEE_Result ta_runtime_import_partition_inputs(ta_partition_t *part,
             continue;
         }
         if (value->data.byte_size) {
-            TEE_MemMove(value->data.ptr, cursor, value->data.byte_size);
+            ta_copy_bytes(value->data.ptr, cursor, value->data.byte_size);
             cursor += value->data.byte_size;
         }
     }
@@ -93,7 +106,7 @@ TEE_Result ta_runtime_export_partition_outputs(const ta_partition_t *part,
             continue;
         }
         if (value->data.byte_size) {
-            TEE_MemMove(cursor, value->data.ptr, value->data.byte_size);
+            ta_copy_bytes(cursor, value->data.ptr, value->data.byte_size);
             cursor += value->data.byte_size;
         }
     }

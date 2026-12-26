@@ -2,13 +2,15 @@ global-incdirs-y += include
 global-incdirs-y += include/backend
 # 性能实验统一覆盖 TA dev kit 默认的 -Os.
 # 所有 reference 和优化 kernel 使用相同的 -O2 编译条件.
-# 分区级时间默认保留; 逐 unit 日志默认关闭, 避免 IMSG 干扰端到端测量.
-# 路径审计时可用 make CONFINFER_TA_ENABLE_UNIT_TIMING=1 单独开启.
+# ConfInfer TA 日志默认关闭。开启后默认保留分区计时。
+# 逐单元计时需同时设置 CONFINFER_TA_LOG=1 和 CONFINFER_TA_ENABLE_UNIT_TIMING=1。
+CONFINFER_TA_LOG ?= 0
 CONFINFER_TA_ENABLE_TIMING ?= 1
 CONFINFER_TA_ENABLE_UNIT_TIMING ?= 0
 CONFINFER_SECURE_EXECUTION_SLOTS ?= 4
 
 cflags-y += -O2
+cflags-y += -DCONFINFER_TA_LOG=$(CONFINFER_TA_LOG)
 cflags-y += -DCONFINFER_TA_ENABLE_TIMING=$(CONFINFER_TA_ENABLE_TIMING)
 cflags-y += -DCONFINFER_TA_ENABLE_UNIT_TIMING=$(CONFINFER_TA_ENABLE_UNIT_TIMING)
 cflags-y += -DCONFINFER_SECURE_EXECUTION_SLOTS=$(CONFINFER_SECURE_EXECUTION_SLOTS)

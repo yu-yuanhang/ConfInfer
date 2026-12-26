@@ -3,6 +3,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+/* XNNPACK copy_nc_x32: 16 KiB per contiguous tile. */
+#define CONFINFER_COPY_X32_TILE 4096U
+
 typedef struct { int32_t axis; uint32_t parameter_first; } confinfer_concat_param_attr_t;
 typedef struct {
     uint32_t axis, outer, input_row, parameter_row, input_count, parameter_count, output_count, tasks, tile;
@@ -30,7 +33,7 @@ static inline bool confinfer_plan_concat_param(uint32_t rank, const uint32_t *a,
     plan->output_count = (uint32_t)(ac + pc);
     const uint32_t row = plan->input_row > plan->parameter_row ? plan->input_row : plan->parameter_row;
     plan->tasks = outer == 1 ? plan->output_count : outer;
-    plan->tile = outer == 1 ? 4096 : (4096 + row - 1) / row;
+    plan->tile = outer == 1 ? CONFINFER_COPY_X32_TILE : (CONFINFER_COPY_X32_TILE + row - 1) / row;
     return true;
 }
 static inline void confinfer_copy_concat_param(const confinfer_concat_param_plan_t *p,

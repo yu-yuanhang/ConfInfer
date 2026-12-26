@@ -39,14 +39,18 @@ TEE_Result TA_CreateEntryPoint(void)
      * 因为 prepare 成功后的模型对象可以超出单个 client session 的生命周期
      */
     ta_runtime_init();
+#if CONFINFER_TA_LOG
     DMSG("TA_CreateEntryPoint");
+#endif
     return TEE_SUCCESS;
 }
 
 void TA_DestroyEntryPoint(void)
 {
     ta_runtime_deinit();
+#if CONFINFER_TA_LOG
     DMSG("TA_DestroyEntryPoint");
+#endif
 }
 
 TEE_Result TA_OpenSessionEntryPoint(uint32_t param_types,
@@ -76,7 +80,9 @@ TEE_Result TA_OpenSessionEntryPoint(uint32_t param_types,
         return TEE_ERROR_OUT_OF_MEMORY;
     }
     *sess_ctx = ctx;
+#if CONFINFER_TA_LOG
     IMSG("ConfInfer TA session opened");
+#endif
     return TEE_SUCCESS;
 }
 
@@ -93,7 +99,9 @@ void TA_CloseSessionEntryPoint(void __maybe_unused *sess_ctx)
         confinfer_ta_session_reset(ctx);
         TEE_Free(ctx);
     }
+#if CONFINFER_TA_LOG
     IMSG("ConfInfer TA session closed");
+#endif
 }
 
 TEE_Result TA_InvokeCommandEntryPoint(void __maybe_unused *sess_ctx,
